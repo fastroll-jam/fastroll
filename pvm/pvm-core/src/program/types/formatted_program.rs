@@ -67,11 +67,13 @@ impl FormattedProgram {
     }
 
     /// Returns `b` of `grow_heap`, the page index plus one of the last page the RW data region can grow to.
+    ///
+    /// The stack size is rounded up to a zone, so the region ends at least a zone below the stack.
     pub fn rw_data_page_limit(&self) -> usize {
         ((1 << 32)
             - 3 * INIT_ZONE_SIZE
             - INIT_INPUT_SIZE
-            - VMUtils::page_align(self.stack_size as usize))
+            - VMUtils::zone_align(self.stack_size as usize))
             / PAGE_SIZE
     }
 

@@ -169,9 +169,9 @@ mod grow_heap_tests {
 
     #[test]
     fn test_grow_heap_rw_data_region_bounds() {
-        // a = (2 Z_Z + Z_Z) / Z_P and b = (2^32 - 3 Z_Z - Z_I - Z_P) / Z_P
+        // a = (2 Z_Z + Z_Z) / Z_P and b = (2^32 - 3 Z_Z - Z_I - Z_Z) / Z_P
         assert_eq!(program().rw_data_first_page(), 48);
-        assert_eq!(program().rw_data_page_limit(), 1_044_431);
+        assert_eq!(program().rw_data_page_limit(), 1_044_416);
     }
 
     #[test]
