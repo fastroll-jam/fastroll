@@ -10,7 +10,7 @@ use crate::{
 use fr_codec::prelude::*;
 use fr_common::{
     constants::constants_encoder::encode_constants_for_fetch_hostcall, workloads::WorkPackage,
-    Hash32, Octets, ServiceId, SignedGas, UnsignedGas,
+    Hash32, Octets, ServiceId, UnsignedGas,
 };
 use fr_pvm_core::{
     program::types::formatted_program::FormattedProgram,
@@ -58,15 +58,14 @@ impl<S: HostStateProvider> GeneralHostFunction<S> {
         if requested_end_page <= rw_data_end_page as RegValue
             || requested_end_page > rw_data_page_limit as RegValue
         {
-            return continue_with_vm_change!(gas: GROW_HEAP_BASE_GAS, r7: rw_data_end_page);
+            let gas = GROW_HEAP_BASE_GAS;
+            check_out_of_gas!(vm.gas_counter, gas);
+            return continue_with_vm_change!(gas: gas, r7: rw_data_end_page);
         }
 
         let gas = GROW_HEAP_BASE_GAS
             + (requested_end_page - rw_data_end_page as RegValue) * GROW_HEAP_GAS_PER_PAGE;
-        if vm.gas_counter < gas as SignedGas {
-            // Keeps the gas counter
-            out_of_gas!(0)
-        }
+        check_out_of_gas!(vm.gas_counter, gas);
 
         tracing::debug!("GROW_HEAP pages={rw_data_end_page}..{requested_end_page}");
         Ok(HostCallResult::continue_with_vm_change(
