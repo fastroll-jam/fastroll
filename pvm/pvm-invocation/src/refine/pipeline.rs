@@ -204,8 +204,8 @@ impl RefinedWorkItemsState {
 
 /// Decides a work item's result and exports from its refine output `r` and exports `e`.
 ///
-/// An output that takes the work report past its size limit gives oversize (`⊝`), and then an export count other than `export_segment_count` gives bad exports (`⊚`).
-/// Otherwise an error `r` stays the result.
+/// An error `r` stays the result.
+/// Otherwise an output that takes the work report past its size limit gives oversize (`⊝`), and then an export count other than `export_segment_count` gives bad exports (`⊚`).
 /// Every error result comes with `export_segment_count` zero segments in place of `e`.
 /// `work_report_blob_size` is `z`, the size of the auth trace and the blob results of the preceding work items.
 ///
@@ -219,16 +219,13 @@ fn decide_work_item_result_and_exports(
     let zero_segments = || vec![ExportDataSegment::default(); export_segment_count];
     let output_size = match &refine_output {
         WorkExecutionResult::Output(octets) => octets.len(),
-        WorkExecutionResult::Error(_) => 0,
+        WorkExecutionResult::Error(_) => return (refine_output, zero_segments()),
     };
     if output_size + work_report_blob_size > WORK_REPORT_OUTPUT_SIZE_LIMIT {
         return (WorkExecutionResult::oversize(), zero_segments());
     }
     if export_segments.len() != export_segment_count {
         return (WorkExecutionResult::wrong_exports_count(), zero_segments());
-    }
-    if let WorkExecutionResult::Error(_) = refine_output {
-        return (refine_output, zero_segments());
     }
     (refine_output, export_segments)
 }
@@ -306,11 +303,11 @@ mod tests {
     }
 
     #[test]
-    fn test_bad_exports_ahead_of_error_output() -> Result<(), Box<dyn Error>> {
+    fn test_error_output_ahead_of_bad_exports() -> Result<(), Box<dyn Error>> {
         // A panicked item exports nothing, though it declares 2 exports
         let (result, exports) =
             decide_work_item_result_and_exports(WorkExecutionResult::panic(), vec![], 2, 0);
-        assert_eq!(result, WorkExecutionResult::wrong_exports_count());
+        assert_eq!(result, WorkExecutionResult::panic());
         assert_eq!(exports, zero_segments(2));
         Ok(())
     }
