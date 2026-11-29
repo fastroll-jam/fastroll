@@ -875,8 +875,12 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
 
                 let accumulator_metadata =
                     x.get_accumulator_metadata(state_provider.clone()).await?;
-                let simulated_threshold_balance = accumulator_metadata
-                    .simulate_threshold_balance_after_mutation(None, Some(lookups_usage_delta));
+                // A footprint out of range also gives `FULL`
+                let Some(simulated_threshold_balance) = accumulator_metadata
+                    .simulate_threshold_balance_after_mutation(None, Some(lookups_usage_delta))
+                else {
+                    continue_full!(gas)
+                };
 
                 if simulated_threshold_balance > accumulator_metadata.balance() {
                     continue_full!(gas)

@@ -4009,6 +4009,53 @@ mod solicit_tests {
     }
 
     #[tokio::test]
+    async fn test_solicit_items_footprint_out_of_range_returns_full() -> Result<(), Box<dyn Error>>
+    {
+        setup_tracing();
+        let fixture = SolicitTestFixture {
+            accumulate_host_balance: Balance::MAX,
+            ..Default::default()
+        };
+        let vm = fixture
+            .prepare_vm_builder()?
+            .with_mem_readable_range(fixture.mem_readable_range.clone())?
+            .build();
+        // A new lookups entry adds 2 items, which takes the items footprint to `2^32`
+        let state_provider = Arc::new(
+            fixture
+                .prepare_state_provider_no_lookups_entry()
+                .with_footprints(fixture.accumulate_host, u32::MAX - 1, 0),
+        );
+        let mut context = fixture
+            .prepare_invocation_context(state_provider.clone())
+            .await?;
+
+        // Check host-call result
+        let res = AccumulateHostFunction::<MockStateManager>::host_solicit(
+            &vm,
+            state_provider.clone(),
+            &mut context,
+            fixture.curr_timeslot_index,
+        )
+        .await?;
+        assert_eq!(res, SolicitTestFixture::host_call_result_full());
+
+        // Check partial state after host-call (no lookups entry added)
+        let x = context.get_mut_accumulate_x().unwrap();
+        assert!(x
+            .partial_state
+            .accounts_sandbox
+            .get_account_lookups_entry(
+                state_provider,
+                fixture.accumulate_host,
+                &(fixture.preimage_hash.clone(), fixture.preimage_size),
+            )
+            .await?
+            .is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_solicit_preimage_length_out_of_range_returns_huh() -> Result<(), Box<dyn Error>> {
         setup_tracing();
         let fixture = SolicitTestFixture::default();

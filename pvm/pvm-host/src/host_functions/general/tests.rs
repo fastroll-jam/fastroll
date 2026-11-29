@@ -1953,6 +1953,41 @@ mod write_tests {
                 .await?
                 .map(|e| e.value.clone()))
         }
+
+        /// Writes the storage entry for an account with `items_footprint` and `octets_footprint`.
+        /// Its gratis storage offset covers any threshold balance, so that only the footprint bounds can give `FULL`.
+        /// Returns the host-call result and the storage entry after the host call.
+        async fn write_with_footprints(
+            &self,
+            items_footprint: u32,
+            octets_footprint: u64,
+        ) -> Result<(HostCallResult, Option<Octets>), Box<dyn Error>> {
+            let vm = self
+                .prepare_vm_builder()?
+                .with_mem_readable_range(self.mem_readable_range_for_key.clone())?
+                .with_mem_readable_range(self.mem_readable_range_for_data.clone())?
+                .build();
+            let state_provider = Arc::new(
+                self.prepare_state_provider()
+                    .with_footprints(self.accumulate_host, items_footprint, octets_footprint)
+                    .with_gratis_storage_offset(self.accumulate_host, Balance::MAX),
+            );
+            let mut context = self
+                .prepare_invocation_context(state_provider.clone())
+                .await?;
+
+            let res = GeneralHostFunction::<MockStateManager>::host_write(
+                self.accumulate_host,
+                &vm,
+                state_provider.clone(),
+                &mut context,
+            )
+            .await?;
+            let storage_entry = self
+                .get_storage_entry_from_partial_state(state_provider, context)
+                .await?;
+            Ok((res, storage_entry))
+        }
     }
 
     #[tokio::test]
@@ -2158,6 +2193,51 @@ mod write_tests {
             .await?
             .expect("Storage entry should exist");
         assert_eq!(storage_entry_added.0, fixture.prev_storage_data.unwrap());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_write_items_footprint_at_max_successful() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        let fixture = WriteTestFixture {
+            prev_storage_data: None,
+            prev_storage_data_size: 0,
+            ..Default::default()
+        };
+        // One more item takes the items footprint to `2^32 − 1`
+        let (res, storage_entry) = fixture.write_with_footprints(u32::MAX - 1, 0).await?;
+        assert_eq!(res, fixture.host_call_result_successful_no_prev_entry());
+        assert!(storage_entry.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_write_items_footprint_out_of_range_returns_full() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        let fixture = WriteTestFixture {
+            prev_storage_data: None,
+            prev_storage_data_size: 0,
+            ..Default::default()
+        };
+        // One more item takes the items footprint to `2^32`
+        let (res, storage_entry) = fixture.write_with_footprints(u32::MAX, 0).await?;
+        assert_eq!(res, fixture.host_call_result_full());
+        assert!(storage_entry.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_write_octets_footprint_out_of_range_returns_full() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        let fixture = WriteTestFixture {
+            prev_storage_data: None,
+            prev_storage_data_size: 0,
+            ..Default::default()
+        };
+        // The new entry's octets take the octets footprint to `2^64` or more
+        let (res, storage_entry) = fixture.write_with_footprints(0, u64::MAX - 100).await?;
+        assert_eq!(res, fixture.host_call_result_full());
+        assert!(storage_entry.is_none());
         Ok(())
     }
 }

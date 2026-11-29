@@ -162,6 +162,34 @@ impl MockStateManager {
         self
     }
 
+    pub(crate) fn with_footprints(
+        mut self,
+        service_id: ServiceId,
+        items_footprint: u32,
+        octets_footprint: u64,
+    ) -> Self {
+        let account = self
+            .accounts
+            .get_mut(&service_id)
+            .expect("Service not found");
+        account.metadata.items_footprint = items_footprint;
+        account.metadata.octets_footprint = octets_footprint;
+        self
+    }
+
+    pub(crate) fn with_gratis_storage_offset(
+        mut self,
+        service_id: ServiceId,
+        gratis_storage_offset: Balance,
+    ) -> Self {
+        let account = self
+            .accounts
+            .get_mut(&service_id)
+            .expect("Service not found");
+        account.metadata.gratis_storage_offset = gratis_storage_offset;
+        self
+    }
+
     pub(crate) fn with_storage_entry(
         mut self,
         service_id: ServiceId,
