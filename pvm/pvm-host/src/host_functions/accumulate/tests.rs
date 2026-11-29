@@ -4176,7 +4176,8 @@ mod forget_tests {
     }
 
     #[tokio::test]
-    async fn test_forget_successful_timeslots_0() -> Result<(), Box<dyn Error>> {
+    async fn test_forget_successful_timeslots_0_keeps_preimages_entry() -> Result<(), Box<dyn Error>>
+    {
         let fixture = ForgetTestFixture::default();
         let vm = fixture
             .prepare_vm_builder()?
@@ -4198,13 +4199,28 @@ mod forget_tests {
         assert_eq!(res, ForgetTestFixture::host_call_result_successful());
 
         // Check partial state after host-call
-        // preimages & lookups entries removed from the partial state
-        ForgetTestFixture::assert_preimages_and_lookups_entries_removed(
-            &mut context,
-            state_provider,
-            &fixture,
-        )
-        .await?;
+        // Only the lookups entry is removed, and the preimages entry of the hash stays
+        let x = context.get_mut_accumulate_x().unwrap();
+        assert!(x
+            .partial_state
+            .accounts_sandbox
+            .get_account_lookups_entry(
+                state_provider.clone(),
+                fixture.accumulate_host,
+                &(fixture.preimage_hash.clone(), fixture.preimage_size)
+            )
+            .await?
+            .is_none());
+        assert!(x
+            .partial_state
+            .accounts_sandbox
+            .get_account_preimages_entry(
+                state_provider,
+                fixture.accumulate_host,
+                &fixture.preimage_hash
+            )
+            .await?
+            .is_some());
         Ok(())
     }
 

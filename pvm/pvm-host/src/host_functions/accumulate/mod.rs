@@ -911,12 +911,12 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
         continue_ok!(gas)
     }
 
-    /// Removes a preimage from the accumulating account's preimage and lookups storage,
-    /// or marks a lookups entry as unavailable by updating its timeslot vector.
+    /// Removes a preimage request of the accumulating account, or marks the requested preimage as unavailable by updating the timeslot vector of its lookups entry.
     ///
-    /// If the timeslot vector indicates the preimage is unavailable, remove the corresponding entries
-    /// from both storages. Otherwise, mark the preimage as unavailable by appending the current timeslot
-    /// to the timeslot vector.
+    /// A request that was never provided (`[]`) loses only its lookups entry.
+    /// An expired `[x, y]` loses both its lookups and preimages entries.
+    /// A `[x]` request, or an expired `[x, y, w]`, is marked unavailable from the current timeslot.
+    /// Any other request returns HUH.
     pub async fn host_forget(
         vm: &VMState,
         state_provider: Arc<S>,
@@ -963,15 +963,7 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
                 let lookups_timeslots = &entry.value;
                 match lookups_timeslots.len() {
                     0 => {
-                        // Remove preimage and lookups storage entry
-                        x.partial_state
-                            .accounts_sandbox
-                            .remove_account_preimages_entry(
-                                state_provider.clone(),
-                                x.accumulate_host,
-                                lookup_hash,
-                            )
-                            .await?;
+                        // Remove the lookups entry only, keeping any preimages entry of the hash
                         x.partial_state
                             .accounts_sandbox
                             .remove_account_lookups_entry(

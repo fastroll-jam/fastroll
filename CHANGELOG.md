@@ -14,6 +14,10 @@ Notable changes to FastRoll, per release. The format is based on [Keep a Changel
 
 ## [Unreleased]
 
+### Changed
+
+- [GP v0.8.1] Keep the preimage when `forget` removes a request that was never provided ([gavofyork/graypaper#545](https://github.com/gavofyork/graypaper/pull/545))
+
 ## [0.2.0] - 2026-11-29
 
 Graypaper: 0.8.0
