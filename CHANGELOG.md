@@ -14,6 +14,10 @@ Notable changes to FastRoll, per release. The format is based on [Keep a Changel
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-29
+
+Graypaper: 0.8.0
+
 ### Changed
 
 - [GP v0.8.0] Make validator sets variable-length, and scale reports, assurances, statistics and ticket entries with the set size ([`2e83e362`](https://github.com/fastroll-jam/fastroll/commit/2e83e362), [`0670821b`](https://github.com/fastroll-jam/fastroll/commit/0670821b), [`c4d57fd9`](https://github.com/fastroll-jam/fastroll/commit/c4d57fd9))
@@ -403,7 +407,8 @@ Graypaper: 0.7.0
 
 - First public binary release of the fuzz target
 
-[Unreleased]: https://github.com/fastroll-jam/fastroll/compare/38e0ef25...HEAD
+[Unreleased]: https://github.com/fastroll-jam/fastroll/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/fastroll-jam/fastroll/compare/v0.1.38...v0.2.0
 [0.1.38]: https://github.com/fastroll-jam/fastroll/compare/v2026.02.18-4a487fb...38e0ef25
 [0.1.37]: https://github.com/fastroll-jam/fastroll/compare/v2026.02.17-d25878a...v2026.02.18-4a487fb
 [0.1.36]: https://github.com/fastroll-jam/fastroll/compare/v2026.02.07-80a8120...v2026.02.17-d25878a
