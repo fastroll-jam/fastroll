@@ -541,10 +541,12 @@ generate_typed_tests! {
     // `solicit` host call with a preimage length of 2^32. Rejected.
     preimage_len_bound_1: "preimage_len_bound-1.json",
 
-    // `solicit` host call with a preimage length of 2^32-1. Accepted.
+    // `solicit` host call with a preimage length of 2^32-1. The vector accepts it.
+    #[ignore = "GP deviation, the 0.8.0 vector accepts a preimage length of 2^32-1 where the post-0.8.0 GP change #542 returns HUH"]
     preimage_len_bound_2: "preimage_len_bound-2.json",
 
-    // `forget` host call for the unprovided preimage of length 2^32-1. Dropped.
+    // `forget` host call for the unprovided preimage of length 2^32-1. The vector drops it.
+    #[ignore = "GP deviation, the 0.8.0 vector accepts a preimage length of 2^32-1 where the post-0.8.0 GP change #542 returns HUH"]
     preimage_len_bound_3: "preimage_len_bound-3.json",
 
     // Service in the always-accumulate set, no reports.

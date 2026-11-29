@@ -14,8 +14,8 @@ use fr_codec::prelude::*;
 use fr_common::{
     utils::tracing::setup_tracing, AuthHash, Balance, ByteArray, ByteEncodable, CodeHash,
     CoreIndex, Hash32, Octets, ServiceId, SignedGas, TimeslotIndex, UnsignedGas, AUTH_QUEUE_SIZE,
-    CORE_COUNT, HASH_SIZE, MAX_VALIDATOR_COUNT, MIN_PUBLIC_SERVICE_ID, PREIMAGE_EXPIRATION_PERIOD,
-    TRANSFER_MEMO_SIZE,
+    CORE_COUNT, HASH_SIZE, MAX_PREIMAGE_LENGTH, MAX_VALIDATOR_COUNT, MIN_PUBLIC_SERVICE_ID,
+    PREIMAGE_EXPIRATION_PERIOD, TRANSFER_MEMO_SIZE,
 };
 use fr_crypto::{
     hash,
@@ -36,8 +36,8 @@ use fr_state::types::{
 };
 use std::{collections::HashMap, error::Error, ops::Range, sync::Arc};
 
-/// Smallest preimage size that preimage host calls reject with `HUH`.
-const OUT_OF_RANGE_PREIMAGE_SIZE: RegValue = 1 << 32;
+/// Smallest preimage length that the preimage host calls reject with `HUH`, `2^32 − 2`.
+const OUT_OF_RANGE_PREIMAGE_LENGTH: RegValue = MAX_PREIMAGE_LENGTH as RegValue + 1;
 
 /// Asserts that the account's sandboxed metadata, preimages and lookups entries are all clean.
 fn assert_account_sandbox_clean(
@@ -1962,6 +1962,72 @@ mod new_tests {
     }
 
     #[tokio::test]
+    async fn test_new_code_preimage_length_out_of_range_returns_huh() -> Result<(), Box<dyn Error>>
+    {
+        setup_tracing();
+        let fixture = NewTestFixture {
+            code_length: OUT_OF_RANGE_PREIMAGE_LENGTH,
+            ..Default::default()
+        };
+        let vm = fixture
+            .prepare_vm_builder()?
+            .with_mem_readable_range(fixture.mem_readable_range.clone())?
+            .build();
+        let state_provider = Arc::new(fixture.prepare_state_provider());
+        let mut context = fixture
+            .prepare_invocation_context(state_provider.clone())
+            .await?;
+
+        // Check host-call result
+        let res = AccumulateHostFunction::<MockStateManager>::host_new(
+            &vm,
+            state_provider.clone(),
+            &mut context,
+            fixture.curr_timeslot_index,
+        )
+        .await?;
+        assert_eq!(res, NewTestFixture::host_call_result_huh());
+
+        // No new account added
+        let x = context.get_accumulate_x().unwrap();
+        assert!(
+            !x.partial_state
+                .accounts_sandbox
+                .account_exists_anywhere(state_provider, x.next_new_service_id)
+                .await?
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_new_code_preimage_length_2_pow_32_panics() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        let fixture = NewTestFixture {
+            code_length: 1 << 32,
+            ..Default::default()
+        };
+        let vm = fixture
+            .prepare_vm_builder()?
+            .with_mem_readable_range(fixture.mem_readable_range.clone())?
+            .build();
+        let state_provider = Arc::new(fixture.prepare_state_provider());
+        let mut context = fixture
+            .prepare_invocation_context(state_provider.clone())
+            .await?;
+
+        // Check host-call result
+        let res = AccumulateHostFunction::<MockStateManager>::host_new(
+            &vm,
+            state_provider,
+            &mut context,
+            fixture.curr_timeslot_index,
+        )
+        .await?;
+        assert_eq!(res, NewTestFixture::host_call_result_panic());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_new_gratis_storage_unauthorized() -> Result<(), Box<dyn Error>> {
         setup_tracing();
         let fixture = NewTestFixture {
@@ -3066,6 +3132,40 @@ mod eject_tests {
     }
 
     #[tokio::test]
+    async fn test_eject_preimage_length_out_of_range_returns_huh() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        // The octets footprint implies a request of length `2^32 − 2`, whose lookups entry exists
+        let fixture = EjectTestFixture {
+            last_preimage_size: MAX_PREIMAGE_LENGTH + 1,
+            eject_service_octets_footprint: 81 + MAX_PREIMAGE_LENGTH as u64 + 1,
+            ..Default::default()
+        };
+        let vm = fixture
+            .prepare_vm_builder()?
+            .with_mem_readable_range(fixture.mem_readable_range.clone())?
+            .build();
+        let state_provider = Arc::new(fixture.prepare_state_provider());
+        let mut context = fixture
+            .prepare_invocation_context(state_provider.clone())
+            .await?;
+
+        // Check host-call result
+        let res = AccumulateHostFunction::<MockStateManager>::host_eject(
+            &vm,
+            state_provider.clone(),
+            &mut context,
+            fixture.curr_timeslot_index,
+        )
+        .await?;
+        assert_eq!(res, EjectTestFixture::host_call_result_huh());
+
+        // Check partial state after host-call
+        EjectTestFixture::assert_partial_state_unchanged(&fixture, &mut context, state_provider)
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_eject_lookups_key_not_found() -> Result<(), Box<dyn Error>> {
         setup_tracing();
         let mut fixture = EjectTestFixture::default();
@@ -3436,12 +3536,12 @@ mod query_tests {
     }
 
     #[tokio::test]
-    async fn test_query_preimage_size_out_of_range_returns_huh() -> Result<(), Box<dyn Error>> {
+    async fn test_query_preimage_length_out_of_range_returns_huh() -> Result<(), Box<dyn Error>> {
         setup_tracing();
         let fixture = QueryTestFixture::default();
         let vm = fixture
             .prepare_vm_builder()?
-            .with_reg(8, OUT_OF_RANGE_PREIMAGE_SIZE)
+            .with_reg(8, OUT_OF_RANGE_PREIMAGE_LENGTH)
             .with_mem_readable_range(fixture.mem_readable_range.clone())?
             .build();
         let state_provider = Arc::new(fixture.prepare_state_provider_timeslots_2());
@@ -3461,13 +3561,13 @@ mod query_tests {
     }
 
     #[tokio::test]
-    async fn test_query_preimage_size_out_of_range_mem_not_readable_returns_huh(
+    async fn test_query_preimage_length_out_of_range_mem_not_readable_returns_huh(
     ) -> Result<(), Box<dyn Error>> {
         setup_tracing();
         let fixture = QueryTestFixture::default();
         let vm = fixture
             .prepare_vm_builder()?
-            .with_reg(8, OUT_OF_RANGE_PREIMAGE_SIZE)
+            .with_reg(8, OUT_OF_RANGE_PREIMAGE_LENGTH)
             .build();
         let state_provider = Arc::new(fixture.prepare_state_provider_timeslots_2());
         let mut context = fixture
@@ -3486,10 +3586,34 @@ mod query_tests {
     }
 
     #[tokio::test]
-    async fn test_query_preimage_size_u32_max_successful() -> Result<(), Box<dyn Error>> {
+    async fn test_query_preimage_length_2_pow_32_returns_huh() -> Result<(), Box<dyn Error>> {
+        let fixture = QueryTestFixture::default();
+        let vm = fixture
+            .prepare_vm_builder()?
+            .with_reg(8, 1u64 << 32)
+            .with_mem_readable_range(fixture.mem_readable_range.clone())?
+            .build();
+        let state_provider = Arc::new(fixture.prepare_state_provider_timeslots_0());
+        let mut context = fixture
+            .prepare_invocation_context(state_provider.clone())
+            .await?;
+
+        // Check host-call result
+        let res = AccumulateHostFunction::<MockStateManager>::host_query(
+            &vm,
+            state_provider,
+            &mut context,
+        )
+        .await?;
+        assert_eq!(res, QueryTestFixture::host_call_result_huh());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_query_max_preimage_length_successful() -> Result<(), Box<dyn Error>> {
         setup_tracing();
         let fixture = QueryTestFixture {
-            preimage_size: u32::MAX,
+            preimage_size: MAX_PREIMAGE_LENGTH,
             ..Default::default()
         };
         let vm = fixture
@@ -3854,12 +3978,12 @@ mod solicit_tests {
     }
 
     #[tokio::test]
-    async fn test_solicit_preimage_size_out_of_range_returns_huh() -> Result<(), Box<dyn Error>> {
+    async fn test_solicit_preimage_length_out_of_range_returns_huh() -> Result<(), Box<dyn Error>> {
         setup_tracing();
         let fixture = SolicitTestFixture::default();
         let vm = fixture
             .prepare_vm_builder()?
-            .with_reg(8, OUT_OF_RANGE_PREIMAGE_SIZE)
+            .with_reg(8, OUT_OF_RANGE_PREIMAGE_LENGTH)
             .with_mem_readable_range(fixture.mem_readable_range.clone())?
             .build();
         let state_provider = Arc::new(fixture.prepare_state_provider_no_lookups_entry());
@@ -3883,13 +4007,13 @@ mod solicit_tests {
     }
 
     #[tokio::test]
-    async fn test_solicit_preimage_size_out_of_range_mem_not_readable_returns_huh(
+    async fn test_solicit_preimage_length_out_of_range_mem_not_readable_returns_huh(
     ) -> Result<(), Box<dyn Error>> {
         setup_tracing();
         let fixture = SolicitTestFixture::default();
         let vm = fixture
             .prepare_vm_builder()?
-            .with_reg(8, OUT_OF_RANGE_PREIMAGE_SIZE)
+            .with_reg(8, OUT_OF_RANGE_PREIMAGE_LENGTH)
             .build();
         let state_provider = Arc::new(fixture.prepare_state_provider_no_lookups_entry());
         let mut context = fixture
@@ -3909,10 +4033,10 @@ mod solicit_tests {
     }
 
     #[tokio::test]
-    async fn test_solicit_preimage_size_u32_max_successful() -> Result<(), Box<dyn Error>> {
+    async fn test_solicit_max_preimage_length_successful() -> Result<(), Box<dyn Error>> {
         setup_tracing();
         let fixture = SolicitTestFixture {
-            preimage_size: u32::MAX,
+            preimage_size: MAX_PREIMAGE_LENGTH,
             ..Default::default()
         };
         let vm = fixture
@@ -4423,11 +4547,11 @@ mod forget_tests {
     }
 
     #[tokio::test]
-    async fn test_forget_preimage_size_out_of_range_returns_huh() -> Result<(), Box<dyn Error>> {
+    async fn test_forget_preimage_length_out_of_range_returns_huh() -> Result<(), Box<dyn Error>> {
         let fixture = ForgetTestFixture::default();
         let vm = fixture
             .prepare_vm_builder()?
-            .with_reg(8, OUT_OF_RANGE_PREIMAGE_SIZE)
+            .with_reg(8, OUT_OF_RANGE_PREIMAGE_LENGTH)
             .with_mem_readable_range(fixture.mem_readable_range.clone())?
             .build();
         let state_provider = Arc::new(fixture.prepare_state_provider_timeslots_0());
@@ -4451,12 +4575,12 @@ mod forget_tests {
     }
 
     #[tokio::test]
-    async fn test_forget_preimage_size_out_of_range_mem_not_readable_returns_huh(
+    async fn test_forget_preimage_length_out_of_range_mem_not_readable_returns_huh(
     ) -> Result<(), Box<dyn Error>> {
         let fixture = ForgetTestFixture::default();
         let vm = fixture
             .prepare_vm_builder()?
-            .with_reg(8, OUT_OF_RANGE_PREIMAGE_SIZE)
+            .with_reg(8, OUT_OF_RANGE_PREIMAGE_LENGTH)
             .build();
         let state_provider = Arc::new(fixture.prepare_state_provider_timeslots_0());
         let mut context = fixture
@@ -4476,16 +4600,16 @@ mod forget_tests {
     }
 
     #[tokio::test]
-    async fn test_forget_preimage_size_u32_max_successful() -> Result<(), Box<dyn Error>> {
+    async fn test_forget_max_preimage_length_successful() -> Result<(), Box<dyn Error>> {
         let fixture = ForgetTestFixture {
-            preimage_size: u32::MAX,
+            preimage_size: MAX_PREIMAGE_LENGTH,
             ..Default::default()
         };
         let vm = fixture
             .prepare_vm_builder()?
             .with_mem_readable_range(fixture.mem_readable_range.clone())?
             .build();
-        // Only the lookups entry, since a preimages entry of `2^32 - 1` octets is too large to build
+        // Only the lookups entry, since a preimages entry of `2^32 − 3` octets is too large to build
         let state_provider = Arc::new(
             MockStateManager::builder()
                 .with_empty_account(fixture.accumulate_host)
@@ -5066,13 +5190,13 @@ mod provide_tests {
     }
 
     #[tokio::test]
-    async fn test_provide_preimage_size_out_of_range_returns_huh() -> Result<(), Box<dyn Error>> {
+    async fn test_provide_preimage_length_out_of_range_returns_huh() -> Result<(), Box<dyn Error>> {
         let fixture = ProvideTestFixture::default();
         let vm = fixture
             .prepare_vm_builder()?
             // Covers the gas per 1024 octets of the size
             .with_gas_counter(1 << 40)
-            .with_reg(9, OUT_OF_RANGE_PREIMAGE_SIZE)
+            .with_reg(9, OUT_OF_RANGE_PREIMAGE_LENGTH)
             .with_mem_readable_range(fixture.mem_readable_range.clone())?
             .build();
         let state_provider = Arc::new(fixture.prepare_state_provider());
@@ -5097,14 +5221,14 @@ mod provide_tests {
     }
 
     #[tokio::test]
-    async fn test_provide_preimage_size_out_of_range_mem_not_readable_returns_huh(
+    async fn test_provide_preimage_length_out_of_range_mem_not_readable_returns_huh(
     ) -> Result<(), Box<dyn Error>> {
         let fixture = ProvideTestFixture::default();
         let vm = fixture
             .prepare_vm_builder()?
             // Covers the gas per 1024 octets of the size
             .with_gas_counter(1 << 40)
-            .with_reg(9, OUT_OF_RANGE_PREIMAGE_SIZE)
+            .with_reg(9, OUT_OF_RANGE_PREIMAGE_LENGTH)
             .build();
         let state_provider = Arc::new(fixture.prepare_state_provider());
         let mut context = fixture
@@ -5124,14 +5248,14 @@ mod provide_tests {
     }
 
     #[tokio::test]
-    async fn test_provide_preimage_size_u32_max_exceeds_readable_mem_panics(
+    async fn test_provide_max_preimage_length_exceeds_readable_mem_panics(
     ) -> Result<(), Box<dyn Error>> {
         let fixture = ProvideTestFixture::default();
         let vm = fixture
             .prepare_vm_builder()?
             // Covers the gas per 1024 octets of the size
             .with_gas_counter(1 << 40)
-            .with_reg(9, u32::MAX)
+            .with_reg(9, MAX_PREIMAGE_LENGTH)
             .with_mem_readable_range(fixture.mem_readable_range.clone())?
             .build();
         let state_provider = Arc::new(fixture.prepare_state_provider());
@@ -5139,7 +5263,7 @@ mod provide_tests {
             .prepare_invocation_context(state_provider.clone())
             .await?;
 
-        // Check host-call result (the size passes the bound, then the `2^32 - 1` octets are unreadable)
+        // Check host-call result (the size passes the bound, then the `2^32 − 3` octets are unreadable)
         let res = AccumulateHostFunction::<MockStateManager>::host_provide(
             fixture.provide_service,
             &vm,

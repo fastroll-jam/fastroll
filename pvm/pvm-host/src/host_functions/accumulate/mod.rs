@@ -11,15 +11,18 @@ use crate::{
 use fr_codec::prelude::*;
 use fr_common::{
     is_validator_set_size, AuthHash, ByteArray, Hash32, Octets, ServiceId, TimeslotIndex,
-    UnsignedGas, AUTH_QUEUE_SIZE, CORE_COUNT, HASH_SIZE, MIN_PUBLIC_SERVICE_ID,
-    PREIMAGE_EXPIRATION_PERIOD, PUBLIC_KEY_SIZE, TRANSFER_MEMO_SIZE,
+    UnsignedGas, AUTH_QUEUE_SIZE, CORE_COUNT, HASH_SIZE, MAX_PREIMAGE_LENGTH,
+    MIN_PUBLIC_SERVICE_ID, PREIMAGE_EXPIRATION_PERIOD, PUBLIC_KEY_SIZE, TRANSFER_MEMO_SIZE,
 };
 use fr_crypto::{
     hash,
     types::{ValidatorKey, ValidatorKeySet, ValidatorKeys},
     Blake2b256,
 };
-use fr_pvm_core::state::{state_change::HostCallVMStateChange, vm_state::VMState};
+use fr_pvm_core::state::{
+    state_change::HostCallVMStateChange,
+    vm_state::{RegIndex, VMState},
+};
 use fr_pvm_types::{
     common::{MemAddress, RegValue},
     invoke_args::DeferredTransfer,
@@ -380,6 +383,12 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
             host_call_panic!(gas)
         };
 
+        // --- Check Code Preimage Length (Err: HUH)
+
+        if code_lookup_len > MAX_PREIMAGE_LENGTH {
+            continue_huh!(gas)
+        }
+
         // --- Check Privilege (Err: HUH)
 
         let Ok(gratis_storage_offset) = vm.read_reg_as_balance(11) else {
@@ -658,10 +667,13 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
 
         // --- Check Eject Account Storage (Err: HUH)
 
-        // Note: This error handling assumes that preimage size (`l` component of lookups key)
-        // exceeding `u32::MAX` implies incorrect lookups key, therefore returning `HUH`.
+        // A request key holds a length of at most `MAX_PREIMAGE_LENGTH`, so a longer `l` gives `HUH`.
+        // Such an `l` would also make the lookups state key collide with a preimages or storage key.
         let preimage_size_u64 = 81.max(eject_account_metadata.octets_footprint) - 81;
-        let Some(preimage_size) = preimage_size_u64.try_into().ok() else {
+        let Some(preimage_size) = u32::try_from(preimage_size_u64)
+            .ok()
+            .filter(|&length| length <= MAX_PREIMAGE_LENGTH)
+        else {
             continue_huh!(gas)
         };
         if eject_account_metadata.items_footprint != 2 {
@@ -710,10 +722,10 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
         check_out_of_gas!(vm.gas_counter, gas);
         let x = get_mut_accumulate_x!(context);
 
-        // --- Check Preimage Size (Err: HUH)
+        // --- Check Preimage Length (Err: HUH)
 
-        // A size of `2^32` or more gives `HUH` even when the hash is unreadable.
-        let Ok(preimage_size) = vm.read_reg_as_u32(8) else {
+        // A length of `2^32 − 2` or more gives `HUH` even when the hash is unreadable.
+        let Some(preimage_size) = read_reg_as_preimage_length(vm, 8) else {
             continue_huh!(gas)
         };
 
@@ -798,10 +810,10 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
         check_out_of_gas!(vm.gas_counter, gas);
         let x = get_mut_accumulate_x!(context);
 
-        // --- Check Preimage Size (Err: HUH)
+        // --- Check Preimage Length (Err: HUH)
 
-        // A size of `2^32` or more gives `HUH` even when the hash is unreadable.
-        let Ok(preimage_size) = vm.read_reg_as_u32(8) else {
+        // A length of `2^32 − 2` or more gives `HUH` even when the hash is unreadable.
+        let Some(preimage_size) = read_reg_as_preimage_length(vm, 8) else {
             continue_huh!(gas)
         };
 
@@ -928,10 +940,10 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
         check_out_of_gas!(vm.gas_counter, gas);
         let x = get_mut_accumulate_x!(context);
 
-        // --- Check Preimage Size (Err: HUH)
+        // --- Check Preimage Length (Err: HUH)
 
-        // A size of `2^32` or more gives `HUH` even when the hash is unreadable.
-        let Ok(preimage_size) = vm.read_reg_as_u32(8) else {
+        // A length of `2^32 − 2` or more gives `HUH` even when the hash is unreadable.
+        let Some(preimage_size) = read_reg_as_preimage_length(vm, 8) else {
             continue_huh!(gas)
         };
 
@@ -1196,10 +1208,10 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
         check_out_of_gas!(vm.gas_counter, gas);
         let x = get_mut_accumulate_x!(context);
 
-        // --- Check Preimage Size (Err: HUH)
+        // --- Check Preimage Length (Err: HUH)
 
-        // A size of `2^32` or more gives `HUH` even when the preimage is unreadable.
-        let Ok(preimage_size) = vm.read_reg_as_u32(9) else {
+        // A length of `2^32 − 2` or more gives `HUH` even when the preimage is unreadable.
+        let Some(preimage_size) = read_reg_as_preimage_length(vm, 9) else {
             continue_huh!(gas)
         };
 
@@ -1278,4 +1290,11 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
         );
         continue_ok!(gas)
     }
+}
+
+/// Reads register `index` as a preimage length, or `None` for a length above `MAX_PREIMAGE_LENGTH`.
+fn read_reg_as_preimage_length(vm: &VMState, index: RegIndex) -> Option<u32> {
+    vm.read_reg_as_u32(index)
+        .ok()
+        .filter(|&length| length <= MAX_PREIMAGE_LENGTH)
 }
