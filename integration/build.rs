@@ -14,21 +14,28 @@ fn read_vector_dir(path: &PathBuf, description: &str) -> ReadDir {
 /// GP version of the jam-fuzzing campaign whose traces run as block-import conformance tests.
 const FUZZ_REPORTS_GP_VERSION: &str = "0.8.0";
 
+/// Reason of the traces whose services call `bless` from a non-manager service.
+const BLESS_FROM_NON_MANAGER: &str =
+    "GP deviation, bless from a non-manager service is accepted where GP #519 and #558 return HUH";
+
 /// Block-import trace groups generated as ignored tests, with the reason.
 /// A group is a `traces/<group>` directory of jam-test-vectors, or `conformance` for the jam-fuzzing traces.
 const IGNORED_TRACE_GROUPS: &[(&str, &str)] = &[
-    ("preimages", "GP 0.8.0 not implemented"),
-    ("preimages_light", "GP 0.8.0 not implemented"),
-    ("storage", "GP 0.8.0 not implemented"),
-    ("storage_light", "GP 0.8.0 not implemented"),
-    ("fuzzy", "GP 0.8.0 not implemented"),
-    ("fuzzy_light", "GP 0.8.0 not implemented"),
-    ("conformance", "GP 0.8.0 not implemented"),
+    ("fuzzy", BLESS_FROM_NON_MANAGER),
+    ("fuzzy_light", BLESS_FROM_NON_MANAGER),
 ];
 
 /// jam-fuzzing traces generated as ignored tests, with the reason.
-/// e.g. a trace retired in `NEWS.md`, or one that follows a GP change made after `FUZZ_REPORTS_GP_VERSION`.
-const RETIRED_TRACES: &[(&str, &str)] = &[];
+/// e.g. a trace retired in `NEWS.md`, or one that deviates from the GP or follows a GP change made after `FUZZ_REPORTS_GP_VERSION`.
+const RETIRED_TRACES: &[(&str, &str)] = &[
+    ("1793273901_5625", BLESS_FROM_NON_MANAGER),
+    ("1793276945_1198", BLESS_FROM_NON_MANAGER),
+    ("1793281522_5703", BLESS_FROM_NON_MANAGER),
+    ("1793732420_2880", BLESS_FROM_NON_MANAGER),
+    ("1793732768_5752", BLESS_FROM_NON_MANAGER),
+    ("1793788758_6079", BLESS_FROM_NON_MANAGER),
+    ("1793812108_4843", BLESS_FROM_NON_MANAGER),
+];
 
 fn find_reason(reasons: &[(&'static str, &'static str)], name: &str) -> Option<&'static str> {
     reasons
