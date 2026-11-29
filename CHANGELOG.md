@@ -31,6 +31,10 @@ Notable changes to FastRoll, per release. The format is based on [Keep a Changel
 - Rename the `fuzz` cargo feature to `allow-future-timeslots`, after the wall-clock timeslot check it skips (e.g. `--features "tiny,allow-future-timeslots"`)
 - Fail the build when more than one chain spec feature is enabled, instead of selecting `tiny` over `full`
 
+### Fixed
+
+- Count only blob results toward the work-report output size, and export zero segments of the declared count for a work item with an error result, so the availability spec covers the `Σ m_e` export segments that the guarantees validation requires
+
 ## [0.2.0] - 2026-11-29
 
 Graypaper: 0.8.0

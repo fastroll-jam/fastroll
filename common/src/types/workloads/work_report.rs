@@ -145,7 +145,7 @@ pub enum WorkExecutionError {
     Panic,
     /// `⊚`: The reported number of exports made is invalid
     BadExports,
-    /// `⊝`: The sum of auth output and all work outputs sizes exceeds `WORK_REPORT_OUTPUT_SIZE_LIMIT`
+    /// `⊝`: The work output takes the auth trace and the blob results of the preceding work items past `WORK_REPORT_OUTPUT_SIZE_LIMIT`
     Oversize,
     /// `BAD`: Service code not available for lookup
     Bad,
