@@ -212,7 +212,7 @@ mod grow_heap_tests {
     }
 
     #[test]
-    fn test_grow_heap_oog_keeps_gas_counter() -> Result<(), Box<dyn Error>> {
+    fn test_grow_heap_oog_consumes_remaining_gas() -> Result<(), Box<dyn Error>> {
         let requested_end_page = program().rw_data_first_page() + 5;
         let gas = GROW_HEAP_BASE_GAS + 3 * GROW_HEAP_GAS_PER_PAGE;
         let vm = vm_with_two_rw_data_pages(requested_end_page, gas as SignedGas - 1)?;
@@ -220,11 +220,22 @@ mod grow_heap_tests {
         let expected = HostCallResult {
             exit_reason: ExitReason::OutOfGas,
             vm_change: HostCallVMStateChange {
-                gas_charge: 0,
+                gas_charge: gas - 1,
                 ..Default::default()
             },
         };
         assert_eq!(res, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn test_grow_heap_oog_without_base_gas_for_request_not_above_end() -> Result<(), Box<dyn Error>>
+    {
+        let rw_data_end_page = program().rw_data_first_page() + 2;
+        let vm = vm_with_two_rw_data_pages(rw_data_end_page, GROW_HEAP_BASE_GAS as SignedGas - 1)?;
+        let res = GeneralHostFunction::<MockStateManager>::host_grow_heap(&vm, &program())?;
+        assert_eq!(res.exit_reason, ExitReason::OutOfGas);
+        assert_eq!(res.vm_change.gas_charge, GROW_HEAP_BASE_GAS - 1);
         Ok(())
     }
 }
