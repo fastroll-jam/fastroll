@@ -11,7 +11,10 @@ use fr_test_utils::{
 };
 use fr_transition::{
     error::TransitionError,
-    state::{services::transition_services_integrate_preimages, timeslot::transition_timeslot},
+    state::{
+        services::{transition_services_integrate_preimages, AccountStateChanges},
+        timeslot::transition_timeslot,
+    },
 };
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -24,7 +27,7 @@ impl StateTransitionTest for PreimagesTest {
     type Input = Input;
     type JamInput = JamInput;
     type State = State;
-    type JamTransitionOutput = ();
+    type JamTransitionOutput = AccountStateChanges;
     type Output = Output;
     type ErrorCode = PreimagesErrorCode;
 

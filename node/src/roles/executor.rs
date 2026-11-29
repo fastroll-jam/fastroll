@@ -257,7 +257,7 @@ impl BlockExecutor {
                 acc_summary.account_state_changes,
             ))
         });
-        let (acc_stats, acc_output_pairs, account_state_changes) = acc_jh.await??;
+        let (acc_stats, acc_output_pairs, mut account_state_changes) = acc_jh.await??;
 
         // LastAccumulateOutputs STF
         let manager = storage.state_manager();
@@ -306,7 +306,7 @@ impl BlockExecutor {
         auth_pool_res?;
         last_acc_at_res?;
         stats_res?;
-        preimage_res?;
+        account_state_changes.extend(preimage_res?);
 
         Ok(BlockExecutionOutput {
             accumulate_root,

@@ -16,7 +16,13 @@ mod fuzz_target_tests {
         ByteEncodable,
     };
     use fr_test_utils::importer_harness::TestCase as BlockImportCase;
-    use std::{io::ErrorKind, path::PathBuf, str::FromStr, time::Duration};
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        io::ErrorKind,
+        path::PathBuf,
+        str::FromStr,
+        time::Duration,
+    };
     use tempfile::tempdir;
     use tokio::{net::UnixStream, task::JoinHandle, time::timeout};
 
@@ -40,8 +46,14 @@ mod fuzz_target_tests {
     }
 
     fn load_test_case(block_number: usize) -> BlockImportCase {
-        let path =
-            format!("../integration/jamtestvectors-polkajam/traces/fallback/{block_number:08}.bin");
+        load_trace_step("fallback", block_number)
+    }
+
+    /// Loads the step of the block `block_number` (1-based) from a jam-test-vectors trace (e.g. `preimages_light`).
+    fn load_trace_step(trace_name: &str, block_number: usize) -> BlockImportCase {
+        let path = format!(
+            "../integration/jamtestvectors-polkajam/traces/{trace_name}/{block_number:08}.bin"
+        );
         let full_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(path);
         let bytes = FileReader::read_bytes(&full_path).expect("Failed to read from .bin");
         BlockImportCase::decode(&mut bytes.as_slice()).expect("Failed to decode test case")
@@ -549,6 +561,62 @@ mod fuzz_target_tests {
         }
 
         // Cleanup
+        cleanup_socket(&socket_path);
+        Ok(())
+    }
+
+    // Handshake + Initialize + ImportBlock with a preimages extrinsic + GetState
+    #[cfg(feature = "tiny")]
+    #[tokio::test]
+    async fn test_fuzz_get_state_includes_integrated_preimages() -> Result<(), FuzzTargetError> {
+        setup_tracing();
+        let _temp_dir_sock = tempdir().unwrap();
+        let socket_path = _temp_dir_sock
+            .path()
+            .join("fuzz_socket")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let _server_jh = run_fuzz_target(socket_path.clone())?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut client = UnixStream::connect(socket_path.clone()).await?;
+        let _ = MockFuzzer::handshake(&mut client).await?;
+
+        // Block #21 integrates a solicited preimage, the only state key its post-state adds
+        let parent_step = load_trace_step("preimages_light", 20);
+        let step = load_trace_step("preimages_light", 21);
+        MockFuzzer::initialize(
+            &mut client,
+            Initialize {
+                header: parent_step.block.header,
+                state: parent_step.post_state.into(),
+                ancestry: Ancestry::default(),
+            },
+        )
+        .await?;
+        let import_res =
+            MockFuzzer::import_block(&mut client, ImportBlock(step.block.clone())).await?;
+        assert!(
+            matches!(&import_res, FuzzMessageKind::StateRoot(root) if root.0 == step.post_state.state_root),
+            "Unexpected ImportBlock response: {import_res:?}"
+        );
+
+        let state = MockFuzzer::get_state(&mut client, GetState(step.block.header.hash()?)).await?;
+        let state_entries = |state: State| -> BTreeMap<_, _> {
+            state.0.into_iter().map(|kv| (kv.key, kv.value)).collect()
+        };
+        let returned_entries = state_entries(state);
+        let posterior_entries = state_entries(step.post_state.into());
+        let differing_keys: BTreeSet<_> = returned_entries
+            .keys()
+            .chain(posterior_entries.keys())
+            .filter(|key| returned_entries.get(*key) != posterior_entries.get(*key))
+            .collect();
+        assert!(
+            differing_keys.is_empty(),
+            "GetState differs from the posterior state at keys {differing_keys:?}"
+        );
+
         cleanup_socket(&socket_path);
         Ok(())
     }

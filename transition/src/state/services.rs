@@ -432,10 +432,12 @@ pub async fn transition_services_last_accumulate_at(
 /// Once entries in `PreimagesXt` are validated, preimage octets are integrated into the
 /// preimages storages of relevant service accounts and current timeslot is pushed into the
 /// lookups storages to mark the preimage data being available.
+///
+/// Returns the state keys of the added preimage entries, which the fuzz target tracks to answer `GetState`.
 pub async fn transition_services_integrate_preimages(
     state_manager: Arc<StateManager>,
     preimages_xt: &PreimagesXt,
-) -> Result<(), TransitionError> {
+) -> Result<AccountStateChanges, TransitionError> {
     tracing::info!("Reports: {} preimages xts", preimages_xt.len());
     // Validate preimages extrinsic data.
     let preimages_validator = PreimagesXtValidator::new(state_manager.clone());
@@ -443,6 +445,7 @@ pub async fn transition_services_integrate_preimages(
 
     let curr_timeslot = state_manager.get_timeslot().await?;
 
+    let mut account_state_changes = AccountStateChanges::default();
     for xt in preimages_xt.iter() {
         let preimage_data_hash = hash::<Blake2b256>(&xt.preimage_data)?;
         let preimage_data_len = xt.preimage_data_len();
@@ -498,8 +501,17 @@ pub async fn transition_services_integrate_preimages(
                     AccountPreimagesEntry::new(xt.preimage_data.clone()),
                 )
                 .await?;
+            account_state_changes
+                .inner
+                .entry(xt.service_id)
+                .or_default()
+                .added_state_keys
+                .insert(get_account_preimage_state_key(
+                    xt.service_id,
+                    &preimage_data_hash,
+                )?);
         }
     }
 
-    Ok(())
+    Ok(account_state_changes)
 }
