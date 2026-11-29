@@ -53,6 +53,7 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
     /// The manager service of the current partial state may change all of them.
     /// Any other service may only hand over the assign, designate or registrar roles it holds, and returns HUH otherwise.
     /// A register of `2^64 − 1` or an assign service entry of `2^32 − 1` keeps the current value.
+    /// An always-accumulate list read from memory with a repeated service id returns HUH.
     pub fn host_bless(
         vm: &VMState,
         context: &mut InvocationContext<S>,
@@ -99,42 +100,46 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
         };
 
         // Read always-accumulate services from the memory
-        let always_accumulate_services = if vm.read_reg(11) == BLESS_KEEP_CURRENT {
-            x.partial_state.always_accumulate_services.clone()
-        } else {
-            let Ok(always_accumulate_offset) = vm.read_reg_as_mem_address(11) else {
-                host_call_panic!(gas)
+        let (always_accumulate_services, has_repeated_always_accumulate_service) =
+            if vm.read_reg(11) == BLESS_KEEP_CURRENT {
+                (x.partial_state.always_accumulate_services.clone(), false)
+            } else {
+                let Ok(always_accumulate_offset) = vm.read_reg_as_mem_address(11) else {
+                    host_call_panic!(gas)
+                };
+                let Ok(always_accumulates_count) = vm.read_reg_as_usize(12) else {
+                    host_call_panic!(gas)
+                };
+                let Some(always_accumulate_len) = always_accumulates_count.checked_mul(12) else {
+                    host_call_panic!(gas)
+                };
+                if !vm
+                    .memory
+                    .is_address_range_readable(always_accumulate_offset, always_accumulate_len)
+                {
+                    host_call_panic!(gas)
+                }
+                let Ok(always_accumulate_services_data) = vm
+                    .memory
+                    .read_bytes(always_accumulate_offset, always_accumulate_len)
+                else {
+                    host_call_panic!(gas)
+                };
+                let mut always_accumulate_services = BTreeMap::new();
+                for always_accumulate_service_data in
+                    always_accumulate_services_data.as_chunks::<12>().0
+                {
+                    let address =
+                        ServiceId::decode_fixed(&mut &always_accumulate_service_data[..4], 4)?;
+                    let basic_gas =
+                        UnsignedGas::decode_fixed(&mut &always_accumulate_service_data[4..], 8)?;
+                    always_accumulate_services.insert(address, basic_gas);
+                }
+                // A repeated service id overwrites its earlier entry, so the map holds fewer entries
+                let has_repeated_service =
+                    always_accumulate_services.len() != always_accumulates_count;
+                (always_accumulate_services, has_repeated_service)
             };
-            let Ok(always_accumulates_count) = vm.read_reg_as_usize(12) else {
-                host_call_panic!(gas)
-            };
-            let Some(always_accumulate_len) = always_accumulates_count.checked_mul(12) else {
-                host_call_panic!(gas)
-            };
-            if !vm
-                .memory
-                .is_address_range_readable(always_accumulate_offset, always_accumulate_len)
-            {
-                host_call_panic!(gas)
-            }
-            let Ok(always_accumulate_services_data) = vm
-                .memory
-                .read_bytes(always_accumulate_offset, always_accumulate_len)
-            else {
-                host_call_panic!(gas)
-            };
-            let mut always_accumulate_services = BTreeMap::new();
-            for always_accumulate_service_data in
-                always_accumulate_services_data.as_chunks::<12>().0
-            {
-                let address =
-                    ServiceId::decode_fixed(&mut &always_accumulate_service_data[..4], 4)?;
-                let basic_gas =
-                    UnsignedGas::decode_fixed(&mut &always_accumulate_service_data[4..], 8)?;
-                always_accumulate_services.insert(address, basic_gas);
-            }
-            always_accumulate_services
-        };
 
         // --- Check Privilege (Err: HUH)
 
@@ -164,7 +169,7 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
             && (registrar == current_registrar as RegValue
                 || x.accumulate_host == current_registrar)
             && always_accumulate_services == x.partial_state.always_accumulate_services;
-        if !is_manager && !changes_only_held_roles {
+        if (!is_manager && !changes_only_held_roles) || has_repeated_always_accumulate_service {
             continue_huh!(gas)
         }
 

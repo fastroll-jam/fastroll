@@ -338,6 +338,37 @@ mod bless_tests {
     }
 
     #[tokio::test]
+    async fn test_bless_repeated_always_accumulate_service_returns_huh(
+    ) -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        let fixture = BlessTestFixture::default();
+        // Two always-accumulate items of the same service id, within the readable range of two items
+        let mut always_accumulates_buf = Vec::with_capacity(24);
+        for gas in [1000u64, 2000] {
+            100u32.encode_to_fixed(&mut always_accumulates_buf, 4)?;
+            gas.encode_to_fixed(&mut always_accumulates_buf, 8)?;
+        }
+        let vm = fixture
+            .prepare_vm_builder()?
+            .with_reg(12, 2u64)
+            .with_mem_data(
+                fixture.always_accumulate_offset,
+                always_accumulates_buf.as_slice(),
+            )?
+            .with_mem_readable_range(fixture.mem_readable_range_assign())?
+            .with_mem_readable_range(fixture.mem_readable_range_always_accumulate())?
+            .build();
+
+        let (res, context) = fixture.invoke_bless(&vm).await?;
+        assert_eq!(
+            res,
+            BlessTestFixture::host_call_result_continue(&vm, HostCallReturnCode::HUH)
+        );
+        fixture.assert_privileges_unchanged(context.get_accumulate_x().unwrap());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_bless_keep_current_registers() -> Result<(), Box<dyn Error>> {
         setup_tracing();
         let default_fixture = BlessTestFixture::default();

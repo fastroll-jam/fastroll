@@ -18,6 +18,7 @@ Notable changes to FastRoll, per release. The format is based on [Keep a Changel
 
 - [GP v0.8.1] Keep the preimage when `forget` removes a request that was never provided ([gavofyork/graypaper#545](https://github.com/gavofyork/graypaper/pull/545))
 - [GP v0.8.1] Return `HUH` from the preimage host calls for preimage lengths of `2^32-2` or more, and from `new` for `2^32-2` and `2^32-1`, since these lengths collide with the state-key discriminators ([gavofyork/graypaper#542](https://github.com/gavofyork/graypaper/pull/542))
+- [GP v0.8.1] Return `HUH` from `bless` when its always-accumulate list repeats a service id ([gavofyork/graypaper#571](https://github.com/gavofyork/graypaper/pull/571))
 
 ## [0.2.0] - 2026-11-29
 
