@@ -44,6 +44,7 @@ Notable changes to FastRoll, per release. The format is based on [Keep a Changel
 - [GP v0.8.1] Clear the gas-charged flag when `Ψ` halts or panics ([gavofyork/graypaper#588](https://github.com/gavofyork/graypaper/pull/588))
 - [GP v0.8.1] Mask the third register of three-register instructions to 4 bits ([gavofyork/graypaper#554](https://github.com/gavofyork/graypaper/pull/554))
 - [GP v0.8.1] Consume all the remaining gas when `grow_heap` runs out of gas ([gavofyork/graypaper#533](https://github.com/gavofyork/graypaper/pull/533))
+- [GP v0.8.1] Round the stack size up to a zone for the upper bound of `grow_heap` ([gavofyork/graypaper#538](https://github.com/gavofyork/graypaper/pull/538))
 - Saturate balances at `2^64-1` on incoming deferred transfers, a rule of the Graypaper 0.8.0 fuzz campaign that no Graypaper version defines ([jam-conformance/jam-fuzzing#212](https://github.com/jam-conformance/jam-fuzzing/pull/212))
 
 ### Fixed
