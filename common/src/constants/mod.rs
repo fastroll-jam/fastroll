@@ -57,6 +57,9 @@ pub const AUTH_QUEUE_SIZE: usize = 80;
 /// `S`: The minimum public service index. Services of indices below these may only be created by the Registrar.
 pub const MIN_PUBLIC_SERVICE_ID: ServiceId = 1 << 16;
 
+/// The largest preimage length a service may request, `2^32 − 3`. A length of `2^32 − 2` or more would collide with the state-key discriminators of preimages and storage entries.
+pub const MAX_PREIMAGE_LENGTH: u32 = u32::MAX - 2;
+
 /// `H`: The size of recent history, in blocks.
 pub const BLOCK_HISTORY_LENGTH: usize = 8;
 

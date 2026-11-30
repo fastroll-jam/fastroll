@@ -528,8 +528,12 @@ impl<S: HostStateProvider> GeneralHostFunction<S> {
                 .await?
                 .ok_or(HostCallError::AccountNotFound(service_id))?; // unreachable (accumulate host / transfer subject account not found)
 
-            let simulated_threshold_balance =
-                metadata.simulate_threshold_balance_after_mutation(Some(storage_usage_delta), None);
+            // A footprint out of range also gives `FULL`
+            let Some(simulated_threshold_balance) =
+                metadata.simulate_threshold_balance_after_mutation(Some(storage_usage_delta), None)
+            else {
+                continue_full!(gas)
+            };
 
             if simulated_threshold_balance > metadata.balance {
                 continue_full!(gas)

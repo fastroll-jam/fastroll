@@ -11,15 +11,18 @@ use crate::{
 use fr_codec::prelude::*;
 use fr_common::{
     is_validator_set_size, AuthHash, ByteArray, Hash32, Octets, ServiceId, TimeslotIndex,
-    UnsignedGas, AUTH_QUEUE_SIZE, CORE_COUNT, HASH_SIZE, MIN_PUBLIC_SERVICE_ID,
-    PREIMAGE_EXPIRATION_PERIOD, PUBLIC_KEY_SIZE, TRANSFER_MEMO_SIZE,
+    UnsignedGas, AUTH_QUEUE_SIZE, CORE_COUNT, HASH_SIZE, MAX_PREIMAGE_LENGTH,
+    MIN_PUBLIC_SERVICE_ID, PREIMAGE_EXPIRATION_PERIOD, PUBLIC_KEY_SIZE, TRANSFER_MEMO_SIZE,
 };
 use fr_crypto::{
     hash,
     types::{ValidatorKey, ValidatorKeySet, ValidatorKeys},
     Blake2b256,
 };
-use fr_pvm_core::state::{state_change::HostCallVMStateChange, vm_state::VMState};
+use fr_pvm_core::state::{
+    state_change::HostCallVMStateChange,
+    vm_state::{RegIndex, VMState},
+};
 use fr_pvm_types::{
     common::{MemAddress, RegValue},
     invoke_args::DeferredTransfer,
@@ -50,6 +53,7 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
     /// The manager service of the current partial state may change all of them.
     /// Any other service may only hand over the assign, designate or registrar roles it holds, and returns HUH otherwise.
     /// A register of `2^64 − 1` or an assign service entry of `2^32 − 1` keeps the current value.
+    /// An always-accumulate list read from memory with a repeated service id returns HUH.
     pub fn host_bless(
         vm: &VMState,
         context: &mut InvocationContext<S>,
@@ -96,42 +100,46 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
         };
 
         // Read always-accumulate services from the memory
-        let always_accumulate_services = if vm.read_reg(11) == BLESS_KEEP_CURRENT {
-            x.partial_state.always_accumulate_services.clone()
-        } else {
-            let Ok(always_accumulate_offset) = vm.read_reg_as_mem_address(11) else {
-                host_call_panic!(gas)
+        let (always_accumulate_services, has_repeated_always_accumulate_service) =
+            if vm.read_reg(11) == BLESS_KEEP_CURRENT {
+                (x.partial_state.always_accumulate_services.clone(), false)
+            } else {
+                let Ok(always_accumulate_offset) = vm.read_reg_as_mem_address(11) else {
+                    host_call_panic!(gas)
+                };
+                let Ok(always_accumulates_count) = vm.read_reg_as_usize(12) else {
+                    host_call_panic!(gas)
+                };
+                let Some(always_accumulate_len) = always_accumulates_count.checked_mul(12) else {
+                    host_call_panic!(gas)
+                };
+                if !vm
+                    .memory
+                    .is_address_range_readable(always_accumulate_offset, always_accumulate_len)
+                {
+                    host_call_panic!(gas)
+                }
+                let Ok(always_accumulate_services_data) = vm
+                    .memory
+                    .read_bytes(always_accumulate_offset, always_accumulate_len)
+                else {
+                    host_call_panic!(gas)
+                };
+                let mut always_accumulate_services = BTreeMap::new();
+                for always_accumulate_service_data in
+                    always_accumulate_services_data.as_chunks::<12>().0
+                {
+                    let address =
+                        ServiceId::decode_fixed(&mut &always_accumulate_service_data[..4], 4)?;
+                    let basic_gas =
+                        UnsignedGas::decode_fixed(&mut &always_accumulate_service_data[4..], 8)?;
+                    always_accumulate_services.insert(address, basic_gas);
+                }
+                // A repeated service id overwrites its earlier entry, so the map holds fewer entries
+                let has_repeated_service =
+                    always_accumulate_services.len() != always_accumulates_count;
+                (always_accumulate_services, has_repeated_service)
             };
-            let Ok(always_accumulates_count) = vm.read_reg_as_usize(12) else {
-                host_call_panic!(gas)
-            };
-            let Some(always_accumulate_len) = always_accumulates_count.checked_mul(12) else {
-                host_call_panic!(gas)
-            };
-            if !vm
-                .memory
-                .is_address_range_readable(always_accumulate_offset, always_accumulate_len)
-            {
-                host_call_panic!(gas)
-            }
-            let Ok(always_accumulate_services_data) = vm
-                .memory
-                .read_bytes(always_accumulate_offset, always_accumulate_len)
-            else {
-                host_call_panic!(gas)
-            };
-            let mut always_accumulate_services = BTreeMap::new();
-            for always_accumulate_service_data in
-                always_accumulate_services_data.as_chunks::<12>().0
-            {
-                let address =
-                    ServiceId::decode_fixed(&mut &always_accumulate_service_data[..4], 4)?;
-                let basic_gas =
-                    UnsignedGas::decode_fixed(&mut &always_accumulate_service_data[4..], 8)?;
-                always_accumulate_services.insert(address, basic_gas);
-            }
-            always_accumulate_services
-        };
 
         // --- Check Privilege (Err: HUH)
 
@@ -161,7 +169,7 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
             && (registrar == current_registrar as RegValue
                 || x.accumulate_host == current_registrar)
             && always_accumulate_services == x.partial_state.always_accumulate_services;
-        if !is_manager && !changes_only_held_roles {
+        if (!is_manager && !changes_only_held_roles) || has_repeated_always_accumulate_service {
             continue_huh!(gas)
         }
 
@@ -379,6 +387,12 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
         let Ok(code_hash_octets) = vm.memory.read_bytes(offset, HASH_SIZE) else {
             host_call_panic!(gas)
         };
+
+        // --- Check Code Preimage Length (Err: HUH)
+
+        if code_lookup_len > MAX_PREIMAGE_LENGTH {
+            continue_huh!(gas)
+        }
 
         // --- Check Privilege (Err: HUH)
 
@@ -658,10 +672,13 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
 
         // --- Check Eject Account Storage (Err: HUH)
 
-        // Note: This error handling assumes that preimage size (`l` component of lookups key)
-        // exceeding `u32::MAX` implies incorrect lookups key, therefore returning `HUH`.
+        // A request key holds a length of at most `MAX_PREIMAGE_LENGTH`, so a longer `l` gives `HUH`.
+        // Such an `l` would also make the lookups state key collide with a preimages or storage key.
         let preimage_size_u64 = 81.max(eject_account_metadata.octets_footprint) - 81;
-        let Some(preimage_size) = preimage_size_u64.try_into().ok() else {
+        let Some(preimage_size) = u32::try_from(preimage_size_u64)
+            .ok()
+            .filter(|&length| length <= MAX_PREIMAGE_LENGTH)
+        else {
             continue_huh!(gas)
         };
         if eject_account_metadata.items_footprint != 2 {
@@ -710,10 +727,10 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
         check_out_of_gas!(vm.gas_counter, gas);
         let x = get_mut_accumulate_x!(context);
 
-        // --- Check Preimage Size (Err: HUH)
+        // --- Check Preimage Length (Err: HUH)
 
-        // A size of `2^32` or more gives `HUH` even when the hash is unreadable.
-        let Ok(preimage_size) = vm.read_reg_as_u32(8) else {
+        // A length of `2^32 − 2` or more gives `HUH` even when the hash is unreadable.
+        let Some(preimage_size) = read_reg_as_preimage_length(vm, 8) else {
             continue_huh!(gas)
         };
 
@@ -798,10 +815,10 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
         check_out_of_gas!(vm.gas_counter, gas);
         let x = get_mut_accumulate_x!(context);
 
-        // --- Check Preimage Size (Err: HUH)
+        // --- Check Preimage Length (Err: HUH)
 
-        // A size of `2^32` or more gives `HUH` even when the hash is unreadable.
-        let Ok(preimage_size) = vm.read_reg_as_u32(8) else {
+        // A length of `2^32 − 2` or more gives `HUH` even when the hash is unreadable.
+        let Some(preimage_size) = read_reg_as_preimage_length(vm, 8) else {
             continue_huh!(gas)
         };
 
@@ -858,8 +875,12 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
 
                 let accumulator_metadata =
                     x.get_accumulator_metadata(state_provider.clone()).await?;
-                let simulated_threshold_balance = accumulator_metadata
-                    .simulate_threshold_balance_after_mutation(None, Some(lookups_usage_delta));
+                // A footprint out of range also gives `FULL`
+                let Some(simulated_threshold_balance) = accumulator_metadata
+                    .simulate_threshold_balance_after_mutation(None, Some(lookups_usage_delta))
+                else {
+                    continue_full!(gas)
+                };
 
                 if simulated_threshold_balance > accumulator_metadata.balance() {
                     continue_full!(gas)
@@ -911,12 +932,12 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
         continue_ok!(gas)
     }
 
-    /// Removes a preimage from the accumulating account's preimage and lookups storage,
-    /// or marks a lookups entry as unavailable by updating its timeslot vector.
+    /// Removes a preimage request of the accumulating account, or marks the requested preimage as unavailable by updating the timeslot vector of its lookups entry.
     ///
-    /// If the timeslot vector indicates the preimage is unavailable, remove the corresponding entries
-    /// from both storages. Otherwise, mark the preimage as unavailable by appending the current timeslot
-    /// to the timeslot vector.
+    /// A request that was never provided (`[]`) loses only its lookups entry.
+    /// An expired `[x, y]` loses both its lookups and preimages entries.
+    /// A `[x]` request, or an expired `[x, y, w]`, is marked unavailable from the current timeslot.
+    /// Any other request returns HUH.
     pub async fn host_forget(
         vm: &VMState,
         state_provider: Arc<S>,
@@ -928,10 +949,10 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
         check_out_of_gas!(vm.gas_counter, gas);
         let x = get_mut_accumulate_x!(context);
 
-        // --- Check Preimage Size (Err: HUH)
+        // --- Check Preimage Length (Err: HUH)
 
-        // A size of `2^32` or more gives `HUH` even when the hash is unreadable.
-        let Ok(preimage_size) = vm.read_reg_as_u32(8) else {
+        // A length of `2^32 − 2` or more gives `HUH` even when the hash is unreadable.
+        let Some(preimage_size) = read_reg_as_preimage_length(vm, 8) else {
             continue_huh!(gas)
         };
 
@@ -963,15 +984,7 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
                 let lookups_timeslots = &entry.value;
                 match lookups_timeslots.len() {
                     0 => {
-                        // Remove preimage and lookups storage entry
-                        x.partial_state
-                            .accounts_sandbox
-                            .remove_account_preimages_entry(
-                                state_provider.clone(),
-                                x.accumulate_host,
-                                lookup_hash,
-                            )
-                            .await?;
+                        // Remove the lookups entry only, keeping any preimages entry of the hash
                         x.partial_state
                             .accounts_sandbox
                             .remove_account_lookups_entry(
@@ -1204,10 +1217,10 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
         check_out_of_gas!(vm.gas_counter, gas);
         let x = get_mut_accumulate_x!(context);
 
-        // --- Check Preimage Size (Err: HUH)
+        // --- Check Preimage Length (Err: HUH)
 
-        // A size of `2^32` or more gives `HUH` even when the preimage is unreadable.
-        let Ok(preimage_size) = vm.read_reg_as_u32(9) else {
+        // A length of `2^32 − 2` or more gives `HUH` even when the preimage is unreadable.
+        let Some(preimage_size) = read_reg_as_preimage_length(vm, 9) else {
             continue_huh!(gas)
         };
 
@@ -1286,4 +1299,11 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
         );
         continue_ok!(gas)
     }
+}
+
+/// Reads register `index` as a preimage length, or `None` for a length above `MAX_PREIMAGE_LENGTH`.
+fn read_reg_as_preimage_length(vm: &VMState, index: RegIndex) -> Option<u32> {
+    vm.read_reg_as_u32(index)
+        .ok()
+        .filter(|&length| length <= MAX_PREIMAGE_LENGTH)
 }
