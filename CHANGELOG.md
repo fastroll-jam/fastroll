@@ -20,6 +20,8 @@ Notable changes to FastRoll, per release. The format is based on [Keep a Changel
 - [GP v0.8.1] Return `HUH` from the preimage host calls for preimage lengths of `2^32-2` or more, and from `new` for `2^32-2` and `2^32-1`, since these lengths collide with the state-key discriminators ([gavofyork/graypaper#542](https://github.com/gavofyork/graypaper/pull/542))
 - [GP v0.8.1] Return `HUH` from `bless` when its always-accumulate list repeats a service id ([gavofyork/graypaper#571](https://github.com/gavofyork/graypaper/pull/571))
 - [GP v0.8.1] Return `FULL` from `write` and `solicit` when the items footprint would reach `2^32` or the octets footprint `2^64` ([gavofyork/graypaper#581](https://github.com/gavofyork/graypaper/pull/581))
+- [GP v0.8.1] Raise the maximum is-authorized code size `W_A` to 196,608 octets ([gavofyork/graypaper#557](https://github.com/gavofyork/graypaper/pull/557))
+- [GP v0.8.1] Decode the code metadata in `Y` as part of the standard program blob, and apply `W_A` and `W_C` to the whole blob ([gavofyork/graypaper#582](https://github.com/gavofyork/graypaper/pull/582))
 
 ## [0.2.0] - 2026-11-29
 

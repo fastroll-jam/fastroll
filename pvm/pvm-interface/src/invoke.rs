@@ -172,14 +172,13 @@ impl InvocationType {
 pub struct PVMInterface;
 impl PVMInterface {
     /// Initializes a PVM instance and executes it with a standard program blob and some arguments.
-    /// This works as a common interface for the four PVM invocation entry-points.
+    /// This works as a common interface for the three PVM invocation entry-points `Ψ_I`, `Ψ_R` and `Ψ_A`.
     ///
     /// # Input Program
-    /// This function accepts a standard program blob as input, which is then decoded into a
-    /// `FormattedProgram` type. The decoding process extracts information about the memory layout
-    /// necessary for initialization. Subsequently, the `code` section of the `FormattedProgram`
-    /// is loaded as an immutable state within the `PVM`. This immutable state allows the program code
-    /// to be utilized during the execution of the `invoke_extended` and `invoke_general` functions.
+    /// This function accepts a standard program blob as input, which is then decoded into a `FormattedProgram` type.
+    /// The decoding process skips the opaque metadata and extracts information about the memory layout necessary for initialization.
+    /// Subsequently, the `code` section of the `FormattedProgram` is loaded as an immutable state within the `PVM`.
+    /// This immutable state allows the program code to be utilized during the execution of the `invoke_extended` and `invoke_general` functions.
     ///
     /// Represents `Ψ_M` of the GP.
     #[allow(clippy::too_many_arguments)]
@@ -557,14 +556,14 @@ mod tests {
     use fr_state::test_utils::init_db_and_manager;
     use std::error::Error;
 
-    /// Encodes a code blob `E(|j|) ⌢ E_1(z) ⌢ E(|c|) ⌢ j ⌢ c ⌢ k` of one `trap` and an empty jump table.
+    /// Encodes a code blob of one `trap` and an empty jump table.
     fn single_trap_code_blob() -> Vec<u8> {
         vec![0, 0, 1, Opcode::TRAP as u8, 0b1]
     }
 
-    /// Encodes a standard program `E_3(|o|) ⌢ E_3(|w|) ⌢ E_2(z) ⌢ E_3(s) ⌢ o ⌢ w ⌢ E_4(|c|) ⌢ c` with empty data sections.
+    /// Encodes a standard program of `code_blob`, with every other section empty.
     fn standard_program(code_blob: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
-        let mut program = vec![0; 3 + 3 + 2 + 3];
+        let mut program = vec![0; 1 + 3 + 3 + 2 + 3];
         program.extend((code_blob.len() as u32).encode_fixed(4)?);
         program.extend_from_slice(code_blob);
         Ok(program)
@@ -597,7 +596,14 @@ mod tests {
         let mut program_with_trailing_octet = valid_program.clone();
         program_with_trailing_octet.push(0);
         let truncated_program = valid_program[..valid_program.len() - 1].to_vec();
+        // Replaces the 1-octet length prefix of the empty metadata with `2^64 - 1`
+        let mut program_with_metadata_beyond_blob = u64::MAX.encode()?;
+        program_with_metadata_beyond_blob.extend_from_slice(&valid_program[1..]);
         let cases = [
+            (
+                "`Y` fails on a metadata length beyond the program",
+                program_with_metadata_beyond_blob,
+            ),
             (
                 "`Y` fails on an octet after the code blob",
                 program_with_trailing_octet,

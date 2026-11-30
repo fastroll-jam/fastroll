@@ -13,7 +13,7 @@ use crate::{
         AccountStateComponent, SimpleStateComponent, StateComponent, StateEntryType,
     },
     types::{
-        privileges::PrivilegedServices, AccountCode, AccountLookupsEntry, AccountMetadata,
+        privileges::PrivilegedServices, AccountLookupsEntry, AccountMetadata,
         AccountPreimagesEntry, AccountStorageEntry, AccumulateHistory, AccumulateQueue, ActiveSet,
         AuthPool, AuthQueue, BlockHistory, DisputesState, EpochEntropy, LastAccumulateOutputs,
         OnChainStatistics, PastSet, PendingReports, SafroleState, SlotSealer, StagingSet, Timeslot,
@@ -668,25 +668,6 @@ impl StateManager {
             .get_account_metadata(service_id)
             .await?
             .map(|metadata| metadata.code_hash))
-    }
-
-    /// Retrieves service account code (preimage of the code hash)
-    /// by utilizing the historical lookup function.
-    ///
-    /// Used by off-chain/in-core PVM invocations (`is-authorized` and `refine`) where direct access
-    /// to on-chain state is not possible.
-    pub async fn get_account_code_by_lookup(
-        &self,
-        service_id: ServiceId,
-        reference_timeslot_index: TimeslotIndex,
-        code_hash: &CodeHash,
-    ) -> Result<Option<AccountCode>, StateManagerError> {
-        let code_preimage = self
-            .lookup_historical_preimage(service_id, &Timeslot(reference_timeslot_index), code_hash)
-            .await?;
-        Ok(code_preimage
-            .map(|code| AccountCode::decode(&mut code.as_slice()))
-            .transpose()?)
     }
 
     /// The historical lookup function `Λ`
