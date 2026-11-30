@@ -1087,6 +1087,7 @@ dependencies = [
  "fr-pvm-interface",
  "fr-pvm-types",
  "fr-state",
+ "tempfile",
  "thiserror 2.0.17",
  "tokio",
  "tracing",

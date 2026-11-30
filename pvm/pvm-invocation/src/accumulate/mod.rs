@@ -121,7 +121,8 @@ impl<S: HostStateProvider> AccumulateInvocation<S> {
             .await?;
         }
 
-        let Some(account_code) = partial_state
+        // The service code, a standard JAM program blob
+        let Some(service_code) = partial_state
             .accounts_sandbox
             .get_account_code(state_manager.clone(), args.accumulate_host)
             .await?
@@ -144,7 +145,8 @@ impl<S: HostStateProvider> AccumulateInvocation<S> {
             }));
         };
 
-        let code_len = account_code.code().len();
+        // The limit covers the whole blob, including its metadata
+        let code_len = service_code.len();
         if code_len > MAX_SERVICE_CODE_SIZE {
             tracing::warn!("Accumulate service code exceeds maximum allowed.");
             // Early exit; propagate partial state mutations (e.g., received transfers amount)
@@ -189,7 +191,7 @@ impl<S: HostStateProvider> AccumulateInvocation<S> {
         let result = PVMInterface::invoke_with_args(
             state_manager,
             args.accumulate_host,
-            account_code.code(),
+            &service_code,
             &InvocationType::Accumulate,
             ACCUMULATE_INITIAL_PC,
             args.gas_limit,

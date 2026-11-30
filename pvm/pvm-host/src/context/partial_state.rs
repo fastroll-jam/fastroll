@@ -1,7 +1,6 @@
 use crate::error::PartialStateError;
-use fr_codec::prelude::*;
 use fr_common::{
-    Balance, CoreIndex, LookupsKey, PreimagesKey, ServiceId, StorageKey, CORE_COUNT,
+    Balance, CoreIndex, LookupsKey, Octets, PreimagesKey, ServiceId, StorageKey, CORE_COUNT,
     MIN_PUBLIC_SERVICE_ID,
 };
 use fr_state::{
@@ -9,7 +8,7 @@ use fr_state::{
     provider::HostStateProvider,
     types::{
         privileges::{AlwaysAccumulateServices, AssignServices, PrivilegedServices},
-        AccountCode, AccountFootprintDelta, AccountLookupsEntry, AccountLookupsEntryExt,
+        AccountFootprintDelta, AccountLookupsEntry, AccountLookupsEntryExt,
         AccountLookupsEntryTimeslots, AccountMetadata, AccountPartialState, AccountPreimagesEntry,
         AccountStorageEntryExt, AccountStorageUsageDelta, AuthQueue, StagingSet, Timeslot,
     },
@@ -434,15 +433,14 @@ impl<S: HostStateProvider> AccountsSandboxMap<S> {
         Ok(())
     }
 
-    /// Retrieves service account code (preimage of the code hash)
-    /// directly from the account preimage storage of the partial state.
+    /// Retrieves the code **`c`** of a service account, the preimage of its code hash, from the account preimages of the partial state.
     ///
-    /// Used by `accumulate` PVM invocation where direct access to on-chain state is possible.
+    /// Used by the `accumulate` PVM invocation, which reads the on-chain state directly.
     pub async fn get_account_code(
         &mut self,
         state_provider: Arc<S>,
         service_id: ServiceId,
-    ) -> Result<Option<AccountCode>, PartialStateError> {
+    ) -> Result<Option<Octets>, PartialStateError> {
         let code_hash = {
             let Some(metadata) = self
                 .get_account_metadata(state_provider.clone(), service_id)
@@ -458,9 +456,7 @@ impl<S: HostStateProvider> AccountsSandboxMap<S> {
         let code_preimage = self
             .get_account_preimages_entry(state_provider, service_id, &code_hash)
             .await?;
-        Ok(code_preimage
-            .map(|code| AccountCode::decode(&mut code.value.as_slice()))
-            .transpose()?)
+        Ok(code_preimage.map(|code_preimage| code_preimage.value))
     }
 
     pub async fn update_account_footprints(

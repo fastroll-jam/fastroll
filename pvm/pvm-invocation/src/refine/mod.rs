@@ -17,7 +17,7 @@ use fr_pvm_interface::invoke::{InvocationType, PVMInterface, PVMInvocationOutput
 use fr_pvm_types::{
     common::ExportDataSegment, constants::REFINE_INITIAL_PC, invoke_args::RefineInvokeArgs,
 };
-use fr_state::manager::StateManager;
+use fr_state::{manager::StateManager, types::Timeslot};
 use std::sync::Arc;
 
 /// `Ψ_M` invocation function arguments for `Ψ_R`
@@ -126,21 +126,21 @@ impl RefineInvocation {
             return Ok(RefineResult::bad());
         }
 
-        // Retrieve the service account code via the historical lookup function
-        let Some(account_code) = state_manager
-            .get_account_code_by_lookup(
+        // Retrieve the service code, a standard JAM program blob, via the historical lookup `Λ`
+        let Some(service_code) = state_manager
+            .lookup_historical_preimage(
                 work_item.service_id,
-                args.package.context.lookup_anchor_timeslot,
+                &Timeslot(args.package.context.lookup_anchor_timeslot),
                 &work_item.service_code_hash,
             )
             .await?
         else {
-            // Failed to get the `refine` code from the service account
             tracing::warn!("Refine service code not found.");
             return Ok(RefineResult::bad());
         };
 
-        if account_code.code().len() > MAX_SERVICE_CODE_SIZE {
+        // The limit covers the whole blob, including its metadata
+        if service_code.len() > MAX_SERVICE_CODE_SIZE {
             tracing::warn!("Refine service code exceeds maximum allowed.");
             return Ok(RefineResult::big());
         }
@@ -158,7 +158,7 @@ impl RefineInvocation {
         let result = PVMInterface::invoke_with_args(
             state_manager,
             work_item.service_id,
-            account_code.code(),
+            &service_code,
             &InvocationType::Refine,
             REFINE_INITIAL_PC,
             work_item.refine_gas_limit,
@@ -186,5 +186,64 @@ impl RefineInvocation {
             PVMInvocationOutput::OutOfGas(_) => Ok(RefineResult::out_of_gas(result.gas_used)),
             PVMInvocationOutput::Panic(_) => Ok(RefineResult::panic(result.gas_used)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::{add_code_preimage, trap_program_filled_with_metadata};
+    use fr_common::workloads::{WorkItem, WorkPackage};
+    use fr_state::{test_utils::init_db_and_manager, types::AccountMetadata};
+    use std::error::Error;
+
+    #[tokio::test]
+    async fn test_refine_limits_service_code_size_including_metadata() -> Result<(), Box<dyn Error>>
+    {
+        let temp_dir = tempfile::tempdir()?;
+        let (_header_db, state_manager) = init_db_and_manager(temp_dir.path().join("db"));
+        let state_manager = Arc::new(state_manager);
+        state_manager
+            .add_account_metadata(0, AccountMetadata::default())
+            .await?;
+
+        let refine_gas_limit: UnsignedGas = 1_000;
+        // The `trap` runs and panics within `W_C`, but metadata past `W_C` makes the code too big
+        // Its basic block costs at least 1 gas, which tells the run from a `Y` failure that panics with no gas used
+        for (service_code_len, expected_result, expected_gas_used) in [
+            (
+                MAX_SERVICE_CODE_SIZE,
+                WorkExecutionResult::panic(),
+                1..=refine_gas_limit,
+            ),
+            (MAX_SERVICE_CODE_SIZE + 1, WorkExecutionResult::big(), 0..=0),
+        ] {
+            let service_code = trap_program_filled_with_metadata(service_code_len)?;
+            let work_item = WorkItem {
+                service_code_hash: add_code_preimage(&state_manager, 0, service_code).await?,
+                refine_gas_limit,
+                ..Default::default()
+            };
+            let args = RefineInvokeArgs {
+                package: WorkPackage {
+                    work_items: vec![work_item].try_into()?,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+
+            let result = RefineInvocation::refine(state_manager.clone(), &args).await?;
+
+            assert_eq!(
+                result.output, expected_result,
+                "service code of {service_code_len} octets"
+            );
+            assert!(
+                expected_gas_used.contains(&result.gas_used),
+                "service code of {service_code_len} octets uses {} gas",
+                result.gas_used
+            );
+        }
+        Ok(())
     }
 }
