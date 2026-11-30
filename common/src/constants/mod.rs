@@ -112,7 +112,7 @@ pub const IS_AUTHORIZED_GAS_PER_WORK_PACKAGE: UnsignedGas = 50_000_000;
 // --- Data Size Limits
 
 /// `W_A`: The maximum size of is-authorized code in octets.
-pub const MAX_IS_AUTHORIZED_CODE_SIZE: usize = 64_000;
+pub const MAX_IS_AUTHORIZED_CODE_SIZE: usize = 196_608;
 
 /// `W_B`: The maximum size of a work-package bundle in octets.
 ///
