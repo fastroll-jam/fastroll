@@ -1195,6 +1195,7 @@ dependencies = [
  "fr-pvm-invocation",
  "fr-pvm-types",
  "fr-state",
+ "tempfile",
  "thiserror 2.0.17",
  "tokio",
  "tracing",

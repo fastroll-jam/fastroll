@@ -210,3 +210,63 @@ async fn handle_per_block_transition(
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fr_common::MAX_VALIDATOR_COUNT;
+    use fr_crypto::types::{ValidatorKey, ValidatorKeySet, ValidatorKeys};
+    use fr_state::{
+        test_utils::init_db_and_manager,
+        types::{ActiveSet, EpochValidatorStats, OnChainStatistics, ValidatorStats},
+    };
+    use std::error::Error;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn test_new_epoch_resizes_current_stats_to_posterior_active_set(
+    ) -> Result<(), Box<dyn Error>> {
+        // `κ'` of 6 validators follows an epoch of `MAX_VALIDATOR_COUNT` validators.
+        const POSTERIOR_ACTIVE_VALIDATOR_COUNT: usize = 6;
+        let temp_dir = tempdir()?;
+        let (_header_db, state_manager) = init_db_and_manager(temp_dir.path().join("db"));
+        let state_manager = Arc::new(state_manager);
+
+        let mut prior_current_epoch_stats = EpochValidatorStats::zeroed(MAX_VALIDATOR_COUNT)?;
+        prior_current_epoch_stats
+            .validator_stats_mut((MAX_VALIDATOR_COUNT - 1) as ValidatorIndex)
+            .blocks_produced_count = 1;
+        state_manager
+            .add_onchain_statistics(OnChainStatistics {
+                validator_stats: ValidatorStats {
+                    curr: prior_current_epoch_stats.clone(),
+                    prev: EpochValidatorStats::default(),
+                },
+                ..Default::default()
+            })
+            .await?;
+        let posterior_active_set = ValidatorKeys::try_from(vec![
+            ValidatorKey::default();
+            POSTERIOR_ACTIVE_VALIDATOR_COUNT
+        ])?;
+        state_manager
+            .add_active_set(ActiveSet(ValidatorKeySet(posterior_active_set)))
+            .await?;
+
+        handle_new_epoch_transition(state_manager.clone()).await?;
+
+        let validator_stats = state_manager
+            .get_onchain_statistics()
+            .await?
+            .validator_stats;
+        assert_eq!(
+            validator_stats.current_epoch_stats(),
+            &EpochValidatorStats::zeroed(POSTERIOR_ACTIVE_VALIDATOR_COUNT)?
+        );
+        assert_eq!(
+            validator_stats.previous_epoch_stats(),
+            &prior_current_epoch_stats
+        );
+        Ok(())
+    }
+}

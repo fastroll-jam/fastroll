@@ -777,6 +777,81 @@ mod tests {
         Ok(work_report)
     }
 
+    mod validate_tests {
+        use super::*;
+        use fr_block::types::extrinsics::guarantees::GuaranteesXtEntries;
+        use fr_common::{is_validator_set_size, MAX_VALIDATOR_COUNT};
+        use fr_crypto::types::{ValidatorKey, ValidatorKeySet, ValidatorKeys};
+        use fr_state::{test_utils::init_db_and_manager, types::ActiveSet};
+        use tempfile::tempdir;
+
+        /// `|κ'|`, a set smaller than `MAX_VALIDATOR_COUNT` that makes only cores 0 to 2 active.
+        /// `tiny` has no set of this size, so the tests return early there.
+        const ACTIVE_VALIDATOR_COUNT: usize = 9;
+
+        /// Validates a guarantees extrinsic of one report on `core_index` with `erasure_shards`, under a `κ'` of `ACTIVE_VALIDATOR_COUNT` validators.
+        async fn validate_one_report(
+            core_index: CoreIndex,
+            erasure_shards: u16,
+        ) -> Result<Result<HashSet<Ed25519PubKey>, XtError>, Box<dyn Error>> {
+            let temp_dir = tempdir()?;
+            let (header_db, state_manager) = init_db_and_manager(temp_dir.path().join("db"));
+            let active_set =
+                ValidatorKeys::try_from(vec![ValidatorKey::default(); ACTIVE_VALIDATOR_COUNT])?;
+            state_manager
+                .add_active_set(ActiveSet(ValidatorKeySet(active_set)))
+                .await?;
+            let validator =
+                GuaranteesXtValidator::new(Arc::new(state_manager), Arc::new(header_db), false);
+
+            let mut work_report = WorkReport {
+                core_index,
+                ..Default::default()
+            };
+            work_report.specs.erasure_shards = erasure_shards;
+            let extrinsic = GuaranteesXt {
+                items: GuaranteesXtEntries::try_from(vec![GuaranteesXtEntry {
+                    work_report,
+                    timeslot_index: 0,
+                    credentials: Vec::new(),
+                }])?,
+            };
+            Ok(validator.validate(&extrinsic, 0).await)
+        }
+
+        #[tokio::test]
+        async fn test_core_at_active_core_count_is_rejected() -> Result<(), Box<dyn Error>> {
+            if !is_validator_set_size(ACTIVE_VALIDATOR_COUNT) {
+                return Ok(());
+            }
+            let first_inactive_core_index = (ACTIVE_VALIDATOR_COUNT / 3) as CoreIndex; // |κ'|/3
+            let result =
+                validate_one_report(first_inactive_core_index, ACTIVE_VALIDATOR_COUNT as u16)
+                    .await?;
+            assert!(
+                matches!(result, Err(XtError::InactiveCoreIndex(core_index)) if core_index == first_inactive_core_index),
+                "{result:?}"
+            );
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn test_erasure_shards_other_than_active_validator_count_are_rejected(
+        ) -> Result<(), Box<dyn Error>> {
+            if !is_validator_set_size(ACTIVE_VALIDATOR_COUNT) {
+                return Ok(());
+            }
+            // One shard per validator of the largest set instead of `κ'`.
+            let erasure_shards = MAX_VALIDATOR_COUNT as u16;
+            let result = validate_one_report(0, erasure_shards).await?;
+            assert!(
+                matches!(result, Err(XtError::InvalidErasureShards(0, shards)) if shards == erasure_shards),
+                "{result:?}"
+            );
+            Ok(())
+        }
+    }
+
     mod validate_work_package_limits_tests {
         use super::*;
         use fr_common::UnsignedGas;

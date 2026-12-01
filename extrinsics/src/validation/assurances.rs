@@ -134,3 +134,68 @@ impl AssurancesXtValidator {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fr_block::types::extrinsics::assurances::AssurancesXtEntries;
+    use fr_common::ValidatorIndex;
+    use fr_crypto::types::{Ed25519Sig, ValidatorKey, ValidatorKeySet, ValidatorKeys};
+    use fr_state::{test_utils::init_db_and_manager, types::ActiveSet};
+    use std::error::Error;
+    use tempfile::tempdir;
+
+    /// `|κ|`, the smallest set, which is below `MAX_VALIDATOR_COUNT` in every spec but `tiny`.
+    const ACTIVE_VALIDATOR_COUNT: usize = 6;
+
+    /// Builds an assurances extrinsic of one entry by `validator_index`, anchored to the zero hash and assuring no core.
+    fn assurance_by(validator_index: ValidatorIndex) -> Result<AssurancesXt, Box<dyn Error>> {
+        Ok(AssurancesXt {
+            items: AssurancesXtEntries::try_from(vec![AssurancesXtEntry {
+                anchor_parent_hash: BlockHeaderHash::default(),
+                assuring_cores_bitvec: Default::default(),
+                validator_index,
+                signature: Ed25519Sig::default(),
+            }])?,
+        })
+    }
+
+    #[tokio::test]
+    async fn test_assurer_index_at_active_validator_count_is_rejected() -> Result<(), Box<dyn Error>>
+    {
+        let temp_dir = tempdir()?;
+        let (_header_db, state_manager) = init_db_and_manager(temp_dir.path().join("db"));
+        let active_set =
+            ValidatorKeys::try_from(vec![ValidatorKey::default(); ACTIVE_VALIDATOR_COUNT])?;
+        state_manager
+            .add_active_set(ActiveSet(ValidatorKeySet(active_set)))
+            .await?;
+        // The assurer indices are checked against the prior `κ`.
+        state_manager.commit_dirty_cache().await?;
+        let validator = AssurancesXtValidator::new(Arc::new(state_manager));
+        // The parent hash differs from every anchor, so an index below `|κ|` fails the anchor check instead.
+        let header_parent_hash = BlockHeaderHash::new([1; 32]);
+
+        let last_assurer_index = (ACTIVE_VALIDATOR_COUNT - 1) as ValidatorIndex;
+        let result = validator
+            .validate(&assurance_by(last_assurer_index)?, &header_parent_hash)
+            .await;
+        assert!(
+            matches!(result, Err(XtError::InvalidAssuranceParentHash(..))),
+            "{result:?}"
+        );
+
+        let first_invalid_assurer_index = ACTIVE_VALIDATOR_COUNT as ValidatorIndex;
+        let result = validator
+            .validate(
+                &assurance_by(first_invalid_assurer_index)?,
+                &header_parent_hash,
+            )
+            .await;
+        assert!(
+            matches!(result, Err(XtError::InvalidValidatorIndex)),
+            "{result:?}"
+        );
+        Ok(())
+    }
+}

@@ -127,3 +127,63 @@ impl RingVrfVerifier {
             .map(Hash32::new)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::traits::SecretKey;
+    use fr_common::MAX_VALIDATOR_COUNT;
+    use std::error::Error;
+
+    const CONTEXT: &[u8] = b"ring vrf context";
+    const MESSAGE: &[u8] = b"ring vrf message";
+
+    /// Returns the Bandersnatch key seed of the validator at `validator_index`.
+    fn validator_seed(validator_index: usize) -> [u8; 4] {
+        (validator_index as u32).to_le_bytes()
+    }
+
+    /// Builds a set of `validator_count` validators whose Bandersnatch keys come from `validator_seed`.
+    fn validator_set_from_seeds(validator_count: usize) -> Result<ValidatorKeySet, Box<dyn Error>> {
+        let validator_keys = (0..validator_count)
+            .map(|validator_index| {
+                let secret_key =
+                    BandersnatchSecretKey::from_seed(&validator_seed(validator_index))?;
+                Ok(ValidatorKey {
+                    bandersnatch: secret_key.public_key()?,
+                    ..Default::default()
+                })
+            })
+            .collect::<Result<Vec<_>, CryptoError>>()?;
+        Ok(ValidatorKeySet(ValidatorKeys::try_from(validator_keys)?))
+    }
+
+    /// Signs with the last validator of a ring of `validator_count` validators, and verifies the signature against that ring.
+    fn assert_ring_vrf_round_trip(validator_count: usize) -> Result<(), Box<dyn Error>> {
+        let validator_set = validator_set_from_seeds(validator_count)?;
+        let prover_index = validator_count - 1;
+        let prover = RingVrfProver::from_seed(
+            prover_index as ValidatorIndex,
+            validator_set.clone(),
+            &validator_seed(prover_index),
+        )?;
+        let signature = prover.sign_ring_vrf(CONTEXT, MESSAGE)?;
+
+        let verifier = RingVrfVerifier::new(&validator_set)?;
+        verifier.verify_ring_vrf(CONTEXT, MESSAGE, &signature)?;
+        assert!(verifier
+            .verify_ring_vrf(CONTEXT, b"another message", &signature)
+            .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_ring_vrf_round_trip_with_six_validators() -> Result<(), Box<dyn Error>> {
+        assert_ring_vrf_round_trip(6)
+    }
+
+    #[test]
+    fn test_ring_vrf_round_trip_with_max_validator_count() -> Result<(), Box<dyn Error>> {
+        assert_ring_vrf_round_trip(MAX_VALIDATOR_COUNT)
+    }
+}
