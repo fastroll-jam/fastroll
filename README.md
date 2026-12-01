@@ -32,8 +32,10 @@ cargo run --features "tiny,allow-future-timeslots" -- fuzz --socket "/tmp/jam_ta
 | Feature | Purpose |
 |---|---|
 | `tiny` | Selects the [tiny](https://docs.jamcha.in/basics/chain-spec/tiny) chain spec. |
-| `full` | Selects the [full](https://docs.jamcha.in/basics/chain-spec/full) chain spec, also used when `tiny` is off. |
+| `full` | Selects the [full](https://docs.jamcha.in/basics/chain-spec/full) chain spec, also used when no chain spec feature is on. |
 | `allow-future-timeslots` | Accepts blocks whose timeslot is ahead of the wall clock, as a fuzz target needs. |
+
+A build enables at most one chain spec feature, so `--all-features` does not build.
 
 ### Run the Docker image
 

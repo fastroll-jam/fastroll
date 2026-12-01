@@ -25,8 +25,17 @@ jobs:
         run: cargo +nightly fmt --all -- --check
 
   clippy:
-    name: Clippy
+    name: Clippy (${{ matrix.chain_spec }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # One entry per chain spec, since at most one chain spec feature builds. Every other feature is in at least one entry.
+        include:
+          - chain_spec: tiny
+            features: "tiny,allow-future-timeslots,flamegraph"
+          - chain_spec: full
+            features: "full"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -60,8 +69,8 @@ jobs:
       - name: Install libclang-dev
         run: sudo apt-get install libclang-dev
 
-      - name: Run clippy
-        run: cargo +stable clippy --workspace --all-targets --all-features -- -D warnings -W clippy::all
+      - name: Run clippy (${{ matrix.chain_spec }} config)
+        run: cargo +stable clippy --workspace --all-targets --features "${{ matrix.features }}" -- -D warnings -W clippy::all
 
   test:
     name: Test (${{ matrix.chain_spec }})
