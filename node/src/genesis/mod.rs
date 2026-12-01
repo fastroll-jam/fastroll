@@ -4,7 +4,7 @@ use crate::genesis::serde_types::{
     block::GenesisBlockHeader, validator_keys::GenesisValidatorKeySet,
 };
 use fr_block::types::block::Block;
-use fr_common::{ByteEncodable, EntropyHash};
+use fr_common::{ByteEncodable, EntropyHash, MAX_VALIDATOR_COUNT};
 use fr_crypto::types::{ValidatorKey, ValidatorKeySet, ValidatorKeys};
 use fr_state::{
     state_utils::SimpleStates,
@@ -14,6 +14,8 @@ use fr_state::{
     },
 };
 
+// Genesis data of the selected chain spec, used by `node run`. A fuzz target takes its genesis state from `Initialize` instead.
+// The `fuzz` spec has no data of its own. It reads the full data and keeps the first `MAX_VALIDATOR_COUNT` validators of the set and of the epoch mark, which list the same keys in the same order.
 #[cfg(feature = "tiny")]
 const GENESIS_BLOCK: &str = include_str!("data/tiny/genesis_block_header.json");
 #[cfg(not(feature = "tiny"))]
@@ -25,14 +27,21 @@ const GENESIS_VALIDATOR_SET: &str = include_str!("data/tiny/genesis_validator_se
 const GENESIS_VALIDATOR_SET: &str = include_str!("data/full/genesis_validator_set.json");
 
 pub fn load_genesis_block() -> Block {
-    let genesis_block_header: GenesisBlockHeader =
+    let mut genesis_block_header: GenesisBlockHeader =
         serde_json::from_str(GENESIS_BLOCK).expect("Failed to parse genesis block JSON file");
+    if cfg!(feature = "fuzz") {
+        genesis_block_header.truncate_epoch_mark_validators(MAX_VALIDATOR_COUNT);
+    }
     Block::from(genesis_block_header)
 }
 
 pub fn load_genesis_validator_set() -> ValidatorKeySet {
-    let genesis_validator_set: GenesisValidatorKeySet = serde_json::from_str(GENESIS_VALIDATOR_SET)
-        .expect("Failed to parse genesis validator set JSON file");
+    let mut genesis_validator_set: GenesisValidatorKeySet =
+        serde_json::from_str(GENESIS_VALIDATOR_SET)
+            .expect("Failed to parse genesis validator set JSON file");
+    if cfg!(feature = "fuzz") {
+        genesis_validator_set.truncate(MAX_VALIDATOR_COUNT);
+    }
     ValidatorKeySet::from(genesis_validator_set)
 }
 
@@ -70,5 +79,17 @@ pub fn genesis_simple_state() -> SimpleStates {
             ..Default::default()
         },
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error;
+
+    #[test]
+    fn test_genesis_validator_set_has_max_validator_count() -> Result<(), Box<dyn Error>> {
+        assert_eq!(load_genesis_validator_set().len(), MAX_VALIDATOR_COUNT);
+        Ok(())
     }
 }
