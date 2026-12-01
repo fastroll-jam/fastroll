@@ -378,8 +378,8 @@ impl BlockImporter {
             });
         }
 
-        // Note: fuzzing may include blocks with arbitrary slot values; skip this check for fuzzing
-        #[cfg(not(feature = "fuzz"))]
+        // The `allow-future-timeslots` feature skips the wall-clock check for a fuzz target, whose blocks carry arbitrary slots.
+        #[cfg(not(feature = "allow-future-timeslots"))]
         if Timeslot::new(current_timeslot_index).is_in_future() {
             return Err(BlockImportError::TimeslotInFuture);
         }

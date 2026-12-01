@@ -71,7 +71,7 @@ jobs:
       matrix:
         include:
           - chain_spec: tiny
-            features: "tiny,fuzz"
+            features: "tiny,allow-future-timeslots"
           - chain_spec: full
             features: "full"
     steps:

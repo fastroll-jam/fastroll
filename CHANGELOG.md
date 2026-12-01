@@ -22,6 +22,7 @@ Notable changes to FastRoll, per release. The format is based on [Keep a Changel
 - [GP v0.8.1] Return `FULL` from `write` and `solicit` when the items footprint would reach `2^32` or the octets footprint `2^64` ([gavofyork/graypaper#581](https://github.com/gavofyork/graypaper/pull/581))
 - [GP v0.8.1] Raise the maximum is-authorized code size `W_A` to 196,608 octets ([gavofyork/graypaper#557](https://github.com/gavofyork/graypaper/pull/557))
 - [GP v0.8.1] Decode the code metadata in `Y` as part of the standard program blob, and apply `W_A` and `W_C` to the whole blob ([gavofyork/graypaper#582](https://github.com/gavofyork/graypaper/pull/582))
+- Rename the `fuzz` cargo feature to `allow-future-timeslots`, after the wall-clock timeslot check it skips (e.g. `--features "tiny,allow-future-timeslots"`)
 
 ## [0.2.0] - 2026-11-29
 

@@ -23,17 +23,17 @@ Building requires the stable Rust toolchain and Clang.
 
 ```bash
 # Build
-cargo build --features "tiny,fuzz"
+cargo build --features "tiny,allow-future-timeslots"
 
 # Run the fuzz target on its default socket
-cargo run --features "tiny,fuzz" -- fuzz --socket "/tmp/jam_target.sock"
+cargo run --features "tiny,allow-future-timeslots" -- fuzz --socket "/tmp/jam_target.sock"
 ```
 
 | Feature | Purpose |
 |---|---|
 | `tiny` | Selects the [tiny](https://docs.jamcha.in/basics/chain-spec/tiny) chain spec. |
 | `full` | Selects the [full](https://docs.jamcha.in/basics/chain-spec/full) chain spec, also used when `tiny` is off. |
-| `fuzz` | Skips timeslot validation against the wall clock. |
+| `allow-future-timeslots` | Accepts blocks whose timeslot is ahead of the wall clock, as a fuzz target needs. |
 
 ### Run the Docker image
 
@@ -91,13 +91,13 @@ Avoid `git submodule update --remote`, because upstream branches may target newe
 
 ```bash
 # All tests
-cargo nextest run --workspace --no-fail-fast --features "tiny,fuzz" --release
+cargo nextest run --workspace --no-fail-fast --features "tiny,allow-future-timeslots" --release
 
 # All block import tests
-cargo nextest run block_import_ --no-fail-fast --features "tiny,fuzz" --release
+cargo nextest run block_import_ --no-fail-fast --features "tiny,allow-future-timeslots" --release
 
 # Block import tests of one group
-cargo nextest run block_import_safrole_ --no-fail-fast --features "tiny,fuzz" --release
+cargo nextest run block_import_safrole_ --no-fail-fast --features "tiny,allow-future-timeslots" --release
 ```
 
 - Block import groups: `fallback`, `safrole`, `storage`, `storage_light`, `preimages`, `preimages_light`, `fuzzy`, `fuzzy_light`, and `conformance` for the fuzzing traces.

@@ -16,9 +16,9 @@ ARG CARGO_BIN_DIR=prod
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/workspace/target \
-    cargo build --locked --package fastroll --profile "${CARGO_PROFILE}" --features "tiny,fuzz" \
+    cargo build --locked --package fastroll --profile "${CARGO_PROFILE}" --features "tiny,allow-future-timeslots" \
     && cp "target/${CARGO_BIN_DIR}/fastroll" /usr/local/bin/fastroll-tiny \
-    && cargo build --locked --package fastroll --profile "${CARGO_PROFILE}" --features "full,fuzz" \
+    && cargo build --locked --package fastroll --profile "${CARGO_PROFILE}" --features "full,allow-future-timeslots" \
     && cp "target/${CARGO_BIN_DIR}/fastroll" /usr/local/bin/fastroll-full
 
 FROM debian:bookworm-slim AS runtime
