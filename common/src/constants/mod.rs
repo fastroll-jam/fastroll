@@ -1,4 +1,4 @@
-use crate::{Balance, ServiceId, UnsignedGas, CORE_COUNT, EPOCH_LENGTH};
+use crate::{Balance, ServiceId, CORE_COUNT, EPOCH_LENGTH};
 
 pub mod constants_encoder;
 
@@ -100,14 +100,6 @@ pub const MIN_BALANCE_PER_OCTET: Balance = 1;
 
 /// `B_S`: The basic minimum balance which all services require.
 pub const MIN_BASIC_BALANCE: Balance = 100;
-
-// --- Gas Limits
-
-/// `G_A`: The gas allocated to invoke a work-report's Accumulation logic.
-pub const ACCUMULATION_GAS_PER_CORE: UnsignedGas = 10_000_000;
-
-/// `G_I`: The gas allocated to invoke a work-package's Is-Authorized logic.
-pub const IS_AUTHORIZED_GAS_PER_WORK_PACKAGE: UnsignedGas = 50_000_000;
 
 // --- Data Size Limits
 

@@ -823,7 +823,6 @@ dependencies = [
 name = "fr-common"
 version = "0.2.0"
 dependencies = [
- "cfg-if",
  "fr-codec",
  "fr-limited-vec",
  "hex",

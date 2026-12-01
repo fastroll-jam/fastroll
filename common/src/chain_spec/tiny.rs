@@ -1,37 +1,21 @@
-use crate::UnsignedGas;
+use crate::chain_spec::ChainSpec;
 
-pub const CHAIN_SPEC: &str = "tiny";
-
-/// `C`: The total number of cores.
-pub const CORE_COUNT: usize = 2;
-
-/// `P`: Length of a timeslot in seconds.
-pub const SLOT_DURATION: u64 = 6;
-
-/// `D`: The period in timeslots after which an unreferenced preimage may be expunged.
-/// `PREIMAGE_EXPIRATION_PERIOD` = `MAX_LOOKUP_ANCHOR_AGE` + `8-hour buffer`
-///
-/// `D` = (full `PREIMAGE_EXPIRATION_PERIOD`) * (tiny EPOCH_LENGTH) / (full EPOCH_LENGTH) = 384
-/// Note: "tiny" configuration has `D` = 384, but here set as 32 for testing purpose.
-pub const PREIMAGE_EXPIRATION_PERIOD: u32 = 32;
-
-/// `L`: The maximum age in timeslots of the lookup anchor.
-pub const MAX_LOOKUP_ANCHOR_AGE: usize = 24;
-
-/// `E`: The length of an epoch in timeslots.
-pub const EPOCH_LENGTH: usize = 12;
-
-/// `Y`: The number of slots into an epoch at which ticket-submission ends.
-pub const TICKET_CONTEST_DURATION: usize = 10;
-
-/// `K`: The maximum number of tickets which may be submitted in a single extrinsic.
-pub const MAX_TICKETS_PER_EXTRINSIC: usize = 3;
-
-/// `R`: The guarantor rotation period in timeslots.
-pub const GUARANTOR_ROTATION_PERIOD: usize = 4;
-
-/// `G_R`: The gas allocated to invoke a work-package's Refine logic.
-pub const REFINE_GAS_PER_WORK_PACKAGE: UnsignedGas = 1_000_000_000;
-
-/// `G_T`: The total gas allocated across for all Accumulation.
-pub const ACCUMULATION_GAS_ALL_CORES: UnsignedGas = 20_000_000;
+impl ChainSpec {
+    /// The `tiny` chain spec of the test vectors, with 2 cores and 6 validators.
+    pub const TINY: Self = Self {
+        name: "tiny",
+        core_count: 2,
+        slot_duration: 6,
+        // Scaling the full `D` by the epoch lengths gives 384, but the tiny test vectors use 32.
+        preimage_expiration_period: 32,
+        max_lookup_anchor_age: 24,
+        epoch_length: 12,
+        ticket_contest_duration: 10,
+        max_tickets_per_extrinsic: 3,
+        guarantor_rotation_period: 4,
+        accumulation_gas_per_core: 10_000_000,
+        is_authorized_gas_per_work_package: 50_000_000,
+        refine_gas_per_work_package: 1_000_000_000,
+        accumulation_gas_all_cores: 20_000_000,
+    };
+}
