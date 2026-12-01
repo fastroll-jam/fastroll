@@ -64,8 +64,16 @@ jobs:
         run: cargo +stable clippy --workspace --all-targets --all-features -- -D warnings -W clippy::all
 
   test:
-    name: Test
+    name: Test (${{ matrix.chain_spec }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - chain_spec: tiny
+            features: "tiny,fuzz"
+          - chain_spec: full
+            features: "full"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -105,20 +113,11 @@ jobs:
       - name: Install nextest pre-built binary
         run: cargo binstall cargo-nextest --secure
 
-      - name: Run tests (tiny config)
+      - name: Run tests (${{ matrix.chain_spec }} config)
         env:
           CARGO_INCREMENTAL: "0"
           RUSTFLAGS: "-C debuginfo=0"
-        run: cargo +stable nextest run --workspace --profile ci --features "tiny,fuzz"
-
-      - name: Clean target directory
-        run: cargo clean
-
-      - name: Run tests (full config)
-        env:
-          CARGO_INCREMENTAL: "0"
-          RUSTFLAGS: "-C debuginfo=0"
-        run: cargo +stable nextest run --workspace --profile ci --features full
+        run: cargo +stable nextest run --workspace --profile ci --features "${{ matrix.features }}"
 
   coverage:
     name: Coverage
