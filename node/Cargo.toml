@@ -33,4 +33,4 @@ tempfile = { workspace = true }
 [features]
 tiny = ["fr-common/tiny"]
 full = ["fr-common/full"]
-fuzz = ["fr-transition/fuzz"]
+allow-future-timeslots = ["fr-transition/allow-future-timeslots"]

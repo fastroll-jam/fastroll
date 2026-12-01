@@ -45,9 +45,9 @@ fn validate_timeslot(
         });
     }
 
-    // Timeslot value cannot be in the future
-    // Note: fuzzing may include blocks with arbitrary slot values; skip this check for fuzzing
-    #[cfg(not(feature = "fuzz"))]
+    // Timeslot value cannot be in the future of the wall clock.
+    // The `allow-future-timeslots` feature skips this check for a fuzz target, whose blocks carry arbitrary slots.
+    #[cfg(not(feature = "allow-future-timeslots"))]
     if current_timeslot.is_in_future() {
         return Err(TransitionError::FutureTimeslot(current_timeslot.slot()));
     }

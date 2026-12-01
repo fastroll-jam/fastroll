@@ -22,4 +22,4 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 
 [features]
-fuzz = []
+allow-future-timeslots = []
