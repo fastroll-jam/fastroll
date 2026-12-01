@@ -35,5 +35,6 @@ tokio = { workspace = true }
 [features]
 tiny = ["fr-test-utils/tiny"]
 full = ["fr-test-utils/full"]
+fuzz = ["fr-test-utils/fuzz"]
 allow-future-timeslots = ["fr-node/allow-future-timeslots", "fr-transition/allow-future-timeslots"]
 flamegraph = ["fr-test-utils/flamegraph"]

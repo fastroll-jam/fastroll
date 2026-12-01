@@ -18,4 +18,5 @@ tokio = { workspace = true }
 [features]
 tiny = ["fr-common/tiny", "fr-node/tiny", "fr-fuzz/tiny"]
 full = ["fr-common/full", "fr-node/full", "fr-fuzz/full"]
+fuzz = ["fr-common/fuzz", "fr-node/fuzz", "fr-fuzz/fuzz"]
 allow-future-timeslots = ["fr-node/allow-future-timeslots"]

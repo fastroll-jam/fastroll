@@ -1,9 +1,10 @@
 use crate::UnsignedGas;
 
 mod full;
+mod fuzz;
 mod tiny;
 
-/// Protocol parameters of one chain spec (e.g. `tiny`, `full`), which differ between specs while every other constant is shared.
+/// Protocol parameters of one chain spec (e.g. `tiny`, `fuzz`, `full`), which differ between specs while every other constant is shared.
 /// One spec is selected at compile time by a cargo feature, and the root constants below (e.g. `CORE_COUNT`) are read from it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChainSpec {
@@ -37,12 +38,18 @@ pub struct ChainSpec {
 }
 
 // Each chain spec feature selects its own constants, so at most one may be enabled. Without one, the spec is `full`.
-#[cfg(all(feature = "tiny", feature = "full"))]
-compile_error!("enable at most one chain spec feature of `tiny` and `full`");
+#[cfg(any(
+    all(feature = "tiny", feature = "fuzz"),
+    all(feature = "tiny", feature = "full"),
+    all(feature = "fuzz", feature = "full"),
+))]
+compile_error!("enable at most one chain spec feature of `tiny`, `fuzz` and `full`");
 
-/// The chain spec of this build, `tiny` under the `tiny` feature and `full` otherwise.
+/// The chain spec of this build, selected by the `tiny` or `fuzz` feature, or `full` without either.
 pub const SELECTED_CHAIN_SPEC: ChainSpec = if cfg!(feature = "tiny") {
     ChainSpec::TINY
+} else if cfg!(feature = "fuzz") {
+    ChainSpec::FUZZ
 } else {
     ChainSpec::FULL
 };
