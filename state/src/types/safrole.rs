@@ -497,3 +497,32 @@ mod ticket_accumulator_tests {
         )
     }
 }
+
+#[cfg(test)]
+mod generate_fallback_keys_tests {
+    use super::*;
+    use fr_common::ByteArray;
+    use std::error::Error;
+
+    #[test]
+    fn test_fallback_keys_of_six_validators_are_their_keys() -> Result<(), Box<dyn Error>> {
+        // Six distinct Bandersnatch keys, fewer than `MAX_VALIDATOR_COUNT` in every spec but `tiny`.
+        let bandersnatch_keys: Vec<BandersnatchPubKey> = (0..6u8)
+            .map(|i| BandersnatchPubKey(ByteArray::new([i; 32])))
+            .collect();
+        let validator_keys = bandersnatch_keys
+            .iter()
+            .map(|bandersnatch| ValidatorKey {
+                bandersnatch: bandersnatch.clone(),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        let validator_set = ValidatorKeySet(ValidatorKeys::try_from(validator_keys)?);
+
+        let fallback_keys = generate_fallback_keys(&validator_set, &EntropyHash::new([7; 32]))?;
+        assert!(fallback_keys
+            .iter()
+            .all(|fallback_key| bandersnatch_keys.contains(fallback_key)));
+        Ok(())
+    }
+}

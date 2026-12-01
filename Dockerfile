@@ -19,7 +19,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --locked --package fastroll --profile "${CARGO_PROFILE}" --features "tiny,allow-future-timeslots" \
     && cp "target/${CARGO_BIN_DIR}/fastroll" /usr/local/bin/fastroll-tiny \
     && cargo build --locked --package fastroll --profile "${CARGO_PROFILE}" --features "full,allow-future-timeslots" \
-    && cp "target/${CARGO_BIN_DIR}/fastroll" /usr/local/bin/fastroll-full
+    && cp "target/${CARGO_BIN_DIR}/fastroll" /usr/local/bin/fastroll-full \
+    && cargo build --locked --package fastroll --profile "${CARGO_PROFILE}" --features "fuzz,allow-future-timeslots" \
+    && cp "target/${CARGO_BIN_DIR}/fastroll" /usr/local/bin/fastroll-fuzz
 
 FROM debian:bookworm-slim AS runtime
 
@@ -29,10 +31,12 @@ RUN apt-get update \
 
 COPY --from=builder /usr/local/bin/fastroll-tiny /usr/local/bin/fastroll-tiny
 COPY --from=builder /usr/local/bin/fastroll-full /usr/local/bin/fastroll-full
+COPY --from=builder /usr/local/bin/fastroll-fuzz /usr/local/bin/fastroll-fuzz
 COPY docker/entrypoint.sh /usr/local/bin/fastroll-entrypoint
 
 RUN chmod 0755 /usr/local/bin/fastroll-tiny \
     /usr/local/bin/fastroll-full \
+    /usr/local/bin/fastroll-fuzz \
     /usr/local/bin/fastroll-entrypoint
 
 ENTRYPOINT ["/usr/local/bin/fastroll-entrypoint"]

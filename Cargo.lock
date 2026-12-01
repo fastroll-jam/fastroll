@@ -823,7 +823,6 @@ dependencies = [
 name = "fr-common"
 version = "0.2.0"
 dependencies = [
- "cfg-if",
  "fr-codec",
  "fr-limited-vec",
  "hex",
@@ -1196,6 +1195,7 @@ dependencies = [
  "fr-pvm-invocation",
  "fr-pvm-types",
  "fr-state",
+ "tempfile",
  "thiserror 2.0.17",
  "tokio",
  "tracing",

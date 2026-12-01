@@ -1,5 +1,7 @@
 //! JAM Codec integration tests
 #![allow(unused_imports)]
+// No codec vectors exist for the `fuzz` chain spec.
+#[cfg(not(feature = "fuzz"))]
 mod codec {
     use fr_asn_types::common::*;
     use fr_block::types::{

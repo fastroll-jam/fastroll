@@ -24,8 +24,11 @@ if [ "${JAM_FUZZ+x}" ]; then
         full)
             fastroll_bin="/usr/local/bin/fastroll-full"
             ;;
+        fuzz)
+            fastroll_bin="/usr/local/bin/fastroll-fuzz"
+            ;;
         *)
-            fail "JAM_FUZZ_SPEC must be either 'tiny' or 'full'"
+            fail "JAM_FUZZ_SPEC must be one of 'tiny', 'full' or 'fuzz'"
             ;;
     esac
 

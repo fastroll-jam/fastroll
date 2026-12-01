@@ -119,3 +119,43 @@ impl GuarantorAssignment {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{collections::BTreeMap, error::Error};
+
+    /// Counts the validators assigned to each core, keyed by core index.
+    fn validator_counts_per_core(core_indices: &[CoreIndex]) -> BTreeMap<CoreIndex, usize> {
+        let mut validator_counts = BTreeMap::new();
+        for &core_index in core_indices {
+            *validator_counts.entry(core_index).or_default() += 1;
+        }
+        validator_counts
+    }
+
+    #[test]
+    fn test_permute_assigns_three_validators_to_each_covered_core() -> Result<(), Box<dyn Error>> {
+        let entropy = Hash32::new([7; 32]);
+        for validator_count in [6, 9, 255] {
+            let covered_core_count = (validator_count / 3) as CoreIndex;
+            let expected_validator_counts: BTreeMap<CoreIndex, usize> = (0..covered_core_count)
+                .map(|core_index| (core_index, 3))
+                .collect();
+            // The first slot of an epoch has no rotation, and its last slot has the largest one.
+            for slot in [0, EPOCH_LENGTH as u32 - 1] {
+                let core_indices = GuarantorAssignment::permute_validator_indices(
+                    validator_count,
+                    &entropy,
+                    Timeslot::new(slot),
+                )?;
+                assert_eq!(
+                    validator_counts_per_core(&core_indices),
+                    expected_validator_counts,
+                    "validator_count={validator_count}, slot={slot}"
+                );
+            }
+        }
+        Ok(())
+    }
+}

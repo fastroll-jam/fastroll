@@ -14,6 +14,10 @@ Notable changes to FastRoll, per release. The format is based on [Keep a Changel
 
 ## [Unreleased]
 
+### Added
+
+- Add the `fuzz` chain spec of jam-fuzzing, with 85 cores and up to 255 validators, selected by the `fuzz` feature and run in the Docker image with `JAM_FUZZ_SPEC=fuzz` ([jam-conformance/jam-fuzzing#215](https://github.com/jam-conformance/jam-fuzzing/issues/215))
+
 ### Changed
 
 - [GP v0.8.1] Keep the preimage when `forget` removes a request that was never provided ([gavofyork/graypaper#545](https://github.com/gavofyork/graypaper/pull/545))

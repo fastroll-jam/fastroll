@@ -36,6 +36,8 @@ jobs:
             features: "tiny,allow-future-timeslots,flamegraph"
           - chain_spec: full
             features: "full"
+          - chain_spec: fuzz
+            features: "fuzz,allow-future-timeslots"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -83,6 +85,8 @@ jobs:
             features: "tiny,allow-future-timeslots"
           - chain_spec: full
             features: "full"
+          - chain_spec: fuzz
+            features: "fuzz,allow-future-timeslots"
     steps:
       - uses: actions/checkout@v4
         with:

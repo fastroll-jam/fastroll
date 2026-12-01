@@ -33,13 +33,14 @@ cargo run --features "tiny,allow-future-timeslots" -- fuzz --socket "/tmp/jam_ta
 |---|---|
 | `tiny` | Selects the [tiny](https://docs.jamcha.in/basics/chain-spec/tiny) chain spec. |
 | `full` | Selects the [full](https://docs.jamcha.in/basics/chain-spec/full) chain spec, also used when no chain spec feature is on. |
+| `fuzz` | Selects the `fuzz` chain spec of [jam-fuzzing #215](https://github.com/jam-conformance/jam-fuzzing/issues/215), the full spec with 85 cores, up to 255 validators and shorter periods. |
 | `allow-future-timeslots` | Accepts blocks whose timeslot is ahead of the wall clock, as a fuzz target needs. |
 
 A build enables at most one chain spec feature, so `--all-features` does not build.
 
 ### Run the Docker image
 
-Each [release](RELEASING.md) publishes an image with the `tiny` and `full` fuzz targets for `linux/amd64`:
+Each [release](RELEASING.md) publishes an image with the `tiny`, `full` and `fuzz` fuzz targets for `linux/amd64`:
 
 ```bash
 docker run --rm \
@@ -54,7 +55,7 @@ docker run --rm \
 | Variable | Description |
 |---|---|
 | `JAM_FUZZ` | Runs the fuzz target when defined. Otherwise the container passes its arguments to the `tiny` binary. |
-| `JAM_FUZZ_SPEC` | Chain spec, `tiny` or `full`. |
+| `JAM_FUZZ_SPEC` | Chain spec, `tiny`, `full` or `fuzz`. |
 | `JAM_FUZZ_DATA_PATH` | Data directory, created at startup. |
 | `JAM_FUZZ_SOCK_PATH` | Unix socket path for the fuzzer. Mount its directory to reach it from the host. |
 | `JAM_FUZZ_LOG_LEVEL` | Optional log level, `error`, `warn`, `info`, `debug` or `trace`. An explicit `RUST_LOG` takes precedence. |

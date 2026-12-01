@@ -25,3 +25,4 @@ tracing = { workspace = true }
 [features]
 tiny = ["fr-common/tiny", "fr-node/tiny"]
 full = ["fr-common/full", "fr-node/full"]
+fuzz = ["fr-common/fuzz", "fr-node/fuzz"]

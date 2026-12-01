@@ -38,6 +38,15 @@ pub(crate) struct GenesisBlockHeader {
     seal: BlockSeal,
 }
 
+impl GenesisBlockHeader {
+    /// Keeps the first `validator_count` validators of the epoch mark.
+    pub(crate) fn truncate_epoch_mark_validators(&mut self, validator_count: usize) {
+        if let Some(epoch_mark) = self.epoch_mark.as_mut() {
+            epoch_mark.validators.truncate(validator_count);
+        }
+    }
+}
+
 impl From<GenesisBlockHeader> for Block {
     fn from(genesis: GenesisBlockHeader) -> Self {
         Self {

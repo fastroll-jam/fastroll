@@ -17,6 +17,7 @@ tokio = { workspace = true }
 [features]
 tiny = ["fr-test-utils/tiny", "fr-node/tiny", "fr-fuzz/tiny"]
 full = ["fr-test-utils/full", "fr-node/full", "fr-fuzz/full"]
+fuzz = ["fr-test-utils/fuzz", "fr-node/fuzz", "fr-fuzz/fuzz"]
 
 [[bench]]
 name = "block_importer"
