@@ -1,4 +1,8 @@
-use std::{env, fs, fs::ReadDir, path::PathBuf};
+use std::{
+    env, fs,
+    fs::ReadDir,
+    path::{Path, PathBuf},
+};
 
 const VECTOR_SETUP_HINT: &str = "run ./scripts/setup-test-vectors.sh from the repository root";
 
@@ -11,8 +15,22 @@ fn read_vector_dir(path: &PathBuf, description: &str) -> ReadDir {
     })
 }
 
-/// GP version of the jam-fuzzing campaign whose traces run as block-import conformance tests.
-const FUZZ_REPORTS_GP_VERSION: &str = "0.8.0";
+/// Chain spec of the jam-test-vectors block-import traces (`traces/<group>`).
+const TEST_VECTOR_TRACES_CHAIN_SPEC: &str = "tiny";
+
+/// A jam-fuzzing campaign whose traces run as block-import conformance tests.
+struct FuzzCampaign {
+    /// GP version, which names the campaign directory `fuzz-reports/<gp_version>`.
+    gp_version: &'static str,
+    /// Chain spec of the campaign traces.
+    chain_spec: &'static str,
+}
+
+/// jam-fuzzing campaigns whose traces run as block-import conformance tests under their chain spec.
+const FUZZ_CAMPAIGNS: &[FuzzCampaign] = &[FuzzCampaign {
+    gp_version: "0.8.0",
+    chain_spec: "tiny",
+}];
 
 /// Reason of the traces whose services call `bless` from a non-manager service.
 const BLESS_FROM_NON_MANAGER: &str =
@@ -26,7 +44,7 @@ const IGNORED_TRACE_GROUPS: &[(&str, &str)] = &[
 ];
 
 /// jam-fuzzing traces generated as ignored tests, with the reason.
-/// e.g. a trace retired in `NEWS.md`, or one that deviates from the GP or follows a GP change made after `FUZZ_REPORTS_GP_VERSION`.
+/// e.g. a trace retired in `NEWS.md`, or one that deviates from the GP or follows a GP change made after the GP version of its campaign.
 const RETIRED_TRACES: &[(&str, &str)] = &[
     ("1793273901_5625", BLESS_FROM_NON_MANAGER),
     ("1793276945_1198", BLESS_FROM_NON_MANAGER),
@@ -53,12 +71,24 @@ fn ignore_attribute(ignored_reason: Option<&str>) -> String {
 
 /// Build script to generate test cases from JSON test vectors
 fn main() {
+    let chain_spec = selected_chain_spec();
     // PVM test cases
     generate_pvm_tests();
     // Block import test cases
-    generate_block_import_tests();
+    generate_block_import_tests(chain_spec);
     // Fuzzer Block import test cases
-    generate_fuzzer_block_import_tests();
+    generate_fuzzer_block_import_tests(chain_spec);
+}
+
+/// Returns the chain spec of the enabled chain spec feature, `full` without one, as `fr-common` selects it.
+fn selected_chain_spec() -> &'static str {
+    if env::var_os("CARGO_FEATURE_TINY").is_some() {
+        "tiny"
+    } else if env::var_os("CARGO_FEATURE_FUZZ").is_some() {
+        "fuzz"
+    } else {
+        "full"
+    }
 }
 
 fn generate_pvm_tests() {
@@ -127,69 +157,92 @@ fn write_block_import_test_cases(
             #[tokio::test]\
             {ignored_attr}\
             async fn block_import_{test_group}_{test_name}() -> Result<(), Box<dyn std::error::Error>> {{
-                run_test_case(\"{test_file_path_str}\").await?;
+                fr_test_utils::importer_harness::run_test_case(\"{test_file_path_str}\").await?;
                 Ok(())
             }}"
         ));
     }
 }
 
-/// Runs block import tests using simple block import harness (no forks)
-fn generate_block_import_tests() {
-    let test_vectors_dir = PathBuf::from("jamtestvectors-polkajam/traces");
-    let full_path = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join(test_vectors_dir);
-    println!("cargo:rerun-if-changed={}", full_path.display());
-
+/// Runs block import tests using simple block import harness (no forks).
+/// The jam-test-vectors trace groups are generated only under their chain spec, `TEST_VECTOR_TRACES_CHAIN_SPEC`.
+fn generate_block_import_tests(chain_spec: &str) {
     let dest_path =
         PathBuf::from(env::var("OUT_DIR").unwrap()).join("generated_block_import_tests.rs");
+    let mut test_case_contents = String::new();
 
-    let mut test_case_contents =
-        String::from("use fr_test_utils::importer_harness::run_test_case;");
+    if chain_spec == TEST_VECTOR_TRACES_CHAIN_SPEC {
+        let test_vectors_dir = PathBuf::from("jamtestvectors-polkajam/traces");
+        let full_path =
+            PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join(test_vectors_dir);
+        println!("cargo:rerun-if-changed={}", full_path.display());
 
-    let block_import_groups = [
-        "fallback",
-        "safrole",
-        "preimages",
-        "preimages_light",
-        "storage",
-        "storage_light",
-    ];
+        let block_import_groups = [
+            "fallback",
+            "safrole",
+            "preimages",
+            "preimages_light",
+            "storage",
+            "storage_light",
+        ];
 
-    for group in block_import_groups {
-        let dir_path = full_path.join(group);
-        let test_files = read_vector_dir(&dir_path, &format!("{group} block-import vectors"));
-        write_block_import_test_cases(test_files, group, &mut test_case_contents);
+        for group in block_import_groups {
+            let dir_path = full_path.join(group);
+            let test_files = read_vector_dir(&dir_path, &format!("{group} block-import vectors"));
+            write_block_import_test_cases(test_files, group, &mut test_case_contents);
+        }
     }
 
     fs::write(&dest_path, test_case_contents).expect("Failed to generate test cases");
 }
 
-/// Runs block import tests using fuzzer harness (supports forks)
-fn generate_fuzzer_block_import_tests() {
+/// Runs block import tests using fuzzer harness (supports forks).
+/// The traces of `FUZZ_CAMPAIGNS` and the jam-test-vectors `fuzzy` groups are generated only under their chain spec.
+fn generate_fuzzer_block_import_tests(chain_spec: &str) {
+    let dest_path =
+        PathBuf::from(env::var("OUT_DIR").unwrap()).join("generated_fuzzer_block_import_tests.rs");
+    let mut test_case_contents = String::new();
+
+    for campaign in FUZZ_CAMPAIGNS
+        .iter()
+        .filter(|campaign| campaign.chain_spec == chain_spec)
+    {
+        write_fuzz_campaign_test_cases(campaign, &mut test_case_contents);
+    }
+
+    if chain_spec == TEST_VECTOR_TRACES_CHAIN_SPEC {
+        let fuzzy_block_groups = ["fuzzy", "fuzzy_light"];
+
+        for group in fuzzy_block_groups {
+            let trace_path = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap())
+                .join(format!("jamtestvectors-polkajam/traces/{group}"));
+            println!("cargo:rerun-if-changed={}", trace_path.display());
+
+            if trace_path.is_dir() {
+                let test_name = format!("block_import_{group}_all");
+                let ignored_reason = find_reason(IGNORED_TRACE_GROUPS, group);
+                write_fuzz_trace_test_case(
+                    &test_name,
+                    &trace_path,
+                    ignored_reason,
+                    &mut test_case_contents,
+                );
+            }
+        }
+    }
+
+    fs::write(&dest_path, test_case_contents).expect("Failed to generate test cases");
+}
+
+/// Appends one test per trace directory of a jam-fuzzing campaign, named `block_import_conformance_<gp_version>_<trace_id>`.
+fn write_fuzz_campaign_test_cases(campaign: &FuzzCampaign, test_case_contents: &mut String) {
     let fuzz_traces_dir = PathBuf::from(format!(
-        "jam-conformance/fuzz-reports/{FUZZ_REPORTS_GP_VERSION}/traces"
+        "jam-conformance/fuzz-reports/{}/traces",
+        campaign.gp_version
     ));
     let fuzz_traces_full_path =
         PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join(fuzz_traces_dir);
     println!("cargo:rerun-if-changed={}", fuzz_traces_full_path.display());
-
-    let dest_path =
-        PathBuf::from(env::var("OUT_DIR").unwrap()).join("generated_fuzzer_block_import_tests.rs");
-
-    let mut test_case_contents = String::from("use fr_fuzz::fuzzer::run_fuzz_trace_dir;");
-
-    let mut write_fuzzer_case = |test_name: &str, trace_path: &PathBuf, ignored_attr: &str| {
-        let trace_path_str = trace_path.to_str().unwrap();
-        test_case_contents.push_str(&format!(
-            "\
-            #[tokio::test]\
-            {ignored_attr}\
-            async fn {test_name}() -> Result<(), Box<dyn std::error::Error>> {{
-                run_fuzz_trace_dir(\"{trace_path_str}\").await?;
-                Ok(())
-            }}"
-        ));
-    };
 
     let trace_dirs = read_vector_dir(&fuzz_traces_full_path, "conformance fuzz traces");
     let mut trace_paths: Vec<PathBuf> = trace_dirs
@@ -205,26 +258,30 @@ fn generate_fuzzer_block_import_tests() {
         };
         let test_name = format!(
             "block_import_conformance_{}_{trace_name}",
-            FUZZ_REPORTS_GP_VERSION.replace('.', "_")
+            campaign.gp_version.replace('.', "_")
         );
         let ignored_reason = find_reason(RETIRED_TRACES, trace_name)
             .or_else(|| find_reason(IGNORED_TRACE_GROUPS, "conformance"));
-        write_fuzzer_case(&test_name, &trace_path, &ignore_attribute(ignored_reason));
+        write_fuzz_trace_test_case(&test_name, &trace_path, ignored_reason, test_case_contents);
     }
+}
 
-    let fuzzy_block_groups = ["fuzzy", "fuzzy_light"];
-
-    for group in fuzzy_block_groups {
-        let trace_path = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap())
-            .join(format!("jamtestvectors-polkajam/traces/{group}"));
-        println!("cargo:rerun-if-changed={}", trace_path.display());
-
-        if trace_path.is_dir() {
-            let test_name = format!("block_import_{group}_all");
-            let ignored_attr = ignore_attribute(find_reason(IGNORED_TRACE_GROUPS, group));
-            write_fuzzer_case(&test_name, &trace_path, &ignored_attr);
-        }
-    }
-
-    fs::write(&dest_path, test_case_contents).expect("Failed to generate test cases");
+/// Appends a test that replays the fuzz trace directory at `trace_path` with `run_fuzz_trace_dir`.
+fn write_fuzz_trace_test_case(
+    test_name: &str,
+    trace_path: &Path,
+    ignored_reason: Option<&str>,
+    test_case_contents: &mut String,
+) {
+    let trace_path_str = trace_path.to_str().unwrap();
+    let ignored_attr = ignore_attribute(ignored_reason);
+    test_case_contents.push_str(&format!(
+        "\
+        #[tokio::test]\
+        {ignored_attr}\
+        async fn {test_name}() -> Result<(), Box<dyn std::error::Error>> {{
+            fr_fuzz::fuzzer::run_fuzz_trace_dir(\"{trace_path_str}\").await?;
+            Ok(())
+        }}"
+    ));
 }
