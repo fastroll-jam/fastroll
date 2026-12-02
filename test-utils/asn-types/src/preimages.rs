@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 pub enum PreimagesErrorCode {
     preimage_unneeded,
     preimages_not_sorted_unique,
+    preimages_too_big,
     reserved,
 }
 

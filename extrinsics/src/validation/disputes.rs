@@ -26,8 +26,8 @@ use std::{collections::HashSet, sync::Arc};
 /// - Offender signatures in `culprits` and `faults` must be ordered by the validator's Ed25519 key.
 ///
 /// ## Length Limit
-/// - `verdicts` may have at most `MAX_VERDICTS_PER_EXTRINSIC` (`M_V`) entries.
-/// - `culprits` and `faults` may each have at most `MAX_OFFENSES_PER_EXTRINSIC` (`M_O`) entries.
+/// - `verdicts` may have at most `MAX_VERDICTS_PER_EXTRINSIC` (`N_V`) entries.
+/// - `culprits` and `faults` may each have at most `MAX_OFFENSES_PER_EXTRINSIC` (`N_O`) entries.
 ///
 /// ## Entry Validation
 /// - No duplicate work-report hashes are allowed within the extrinsic or among any previously reported hashes.
