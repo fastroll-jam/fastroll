@@ -69,10 +69,10 @@ pub const MAX_WORK_ITEMS_PER_PACKAGE: usize = 16;
 /// `J`: The maximum sum of dependency items in a work-report.
 pub const MAX_REPORT_DEPENDENCIES: usize = 8;
 
-/// `M_V`: The maximum number of verdicts in a single disputes extrinsic.
+/// `N_V`: The maximum number of verdicts in a single disputes extrinsic.
 pub const MAX_VERDICTS_PER_EXTRINSIC: usize = 16;
 
-/// `M_O`: The maximum number each of culprits or faults in a single disputes extrinsic.
+/// `N_O`: The maximum number each of culprits or faults in a single disputes extrinsic.
 pub const MAX_OFFENSES_PER_EXTRINSIC: usize = 16;
 
 /// `N_P`: The maximum number of preimages in a single preimages extrinsic.
