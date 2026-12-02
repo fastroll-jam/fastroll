@@ -75,6 +75,12 @@ pub const MAX_VERDICTS_PER_EXTRINSIC: usize = 16;
 /// `M_O`: The maximum number each of culprits or faults in a single disputes extrinsic.
 pub const MAX_OFFENSES_PER_EXTRINSIC: usize = 16;
 
+/// `N_P`: The maximum number of preimages in a single preimages extrinsic.
+pub const MAX_PREIMAGES_PER_EXTRINSIC: usize = 256;
+
+/// `N_D`: The maximum total size of preimage data in a single preimages extrinsic, in octets.
+pub const MAX_PREIMAGE_DATA_SIZE_PER_EXTRINSIC: usize = 1 << 25;
+
 /// `U`: The period in timeslots after which reported but unavailable work may be replaced.
 pub const PENDING_REPORT_TIMEOUT: usize = 5;
 

@@ -183,7 +183,11 @@ pub enum XtError {
     BannedValidator(ValidatorIndex),
 
     // Preimages validation errors
-    #[error("Preimage lookups must be sorted by service id")]
+    #[error("The number of preimage entries ({0}) exceeds the allowed preimages ({1})")]
+    PreimagesEntryLimitExceeded(usize, usize),
+    #[error("The total size of preimage data ({0} octets) exceeds the allowed size ({1} octets)")]
+    PreimageDataSizeLimitExceeded(usize, usize),
+    #[error("Preimage lookups must be sorted by service id and preimage data")]
     PreimageLookupsNotSorted,
     #[error("Duplicate preimage lookup entry found")]
     DuplicatePreimageLookup,

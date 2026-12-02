@@ -13,6 +13,9 @@ pub fn map_error_to_custom_code(e: TransitionError) -> PreimagesErrorCode {
         | TransitionError::XtError(XtError::PreimageNotSolicited(_)) => {
             PreimagesErrorCode::preimage_unneeded
         }
+        TransitionError::XtError(XtError::PreimageDataSizeLimitExceeded(_, _)) => {
+            PreimagesErrorCode::preimages_too_big
+        }
         _ => PreimagesErrorCode::reserved,
     }
 }
