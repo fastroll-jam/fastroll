@@ -53,6 +53,7 @@ mod tests {
     use super::*;
     use crate::signers::{Signer, Verifier};
     use rand::rngs::OsRng;
+    use std::error::Error;
 
     // Helper function to create a message
     fn create_message() -> Vec<u8> {
@@ -130,5 +131,28 @@ mod tests {
         assert!(invalid_verifier
             .verify_message(&message, &signature)
             .is_err());
+    }
+
+    #[test]
+    fn test_verify_message_fails_under_null_validator_key() -> Result<(), Box<dyn Error>> {
+        // A forged signature with the identity point as `R` and zero as `s`. It verifies any message under a key of small order, such as the all-zero key.
+        let mut forged_signature_octets = [0u8; 64];
+        forged_signature_octets[0] = 1;
+        let forged_signature = Ed25519Sig::from_slice(&forged_signature_octets)?;
+        let message = create_message();
+
+        let zero_key_verifier = Ed25519Verifier::new(Ed25519PubKey::default());
+        assert!(zero_key_verifier
+            .verify_message(&message, &forged_signature)
+            .is_ok());
+
+        let null_key_verifier = Ed25519Verifier::new(ValidatorKey::NULL.ed25519);
+        assert!(matches!(
+            null_key_verifier.verify_message(&message, &forged_signature),
+            Err(CryptoError::Ed25519Error(
+                ed25519_consensus::Error::MalformedPublicKey
+            ))
+        ));
+        Ok(())
     }
 }

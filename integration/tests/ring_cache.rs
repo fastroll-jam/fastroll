@@ -319,7 +319,7 @@ async fn ring_cache_nullifies_offenders_from_staging_entry() -> Result<(), Box<d
     let new_staging_entry = staging.expect("staging cache should exist");
 
     // Check nullified
-    assert_eq!(new_staging_entry.validator_set[0], ValidatorKey::default());
+    assert_eq!(new_staging_entry.validator_set[0], ValidatorKey::NULL);
 
     let mut validator_set_with_punishment = staging_entry.validator_set.clone();
     validator_set_with_punishment.nullify_punished_validators(&[offender_key]);

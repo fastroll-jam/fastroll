@@ -81,6 +81,22 @@ impl Display for ValidatorKey {
 }
 
 impl ValidatorKey {
+    /// `K_0`: The null validator key, which replaces the key of a validator kept out of the protocol (e.g. an offender in `ψ'_O`, replaced by `Φ` in `γ'_P`, `M` and `M*`).
+    ///
+    /// No valid signature exists under it. Its Bandersnatch, BLS and metadata parts are zero.
+    /// Its Ed25519 part is `0x02` followed by zeros, which encodes no curve point.
+    /// The all-zero Ed25519 encoding is a point of order 4, under which a signature can be forged for any message.
+    pub const NULL: Self = Self {
+        bandersnatch: BandersnatchPubKey(ByteArray([0; 32])),
+        ed25519: Ed25519PubKey(ByteArray({
+            let mut octets = [0; 32];
+            octets[0] = 2;
+            octets
+        })),
+        bls: BlsPubKey(ByteArray([0; 144])),
+        metadata: ValidatorMetadata(ByteArray([0; 128])),
+    };
+
     pub fn to_byte_array(self) -> ByteArray<PUBLIC_KEY_SIZE> {
         let mut result = [0u8; PUBLIC_KEY_SIZE];
 

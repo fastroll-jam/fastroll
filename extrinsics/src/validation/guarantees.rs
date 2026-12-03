@@ -19,7 +19,7 @@ use fr_common::{
 use fr_crypto::{
     hash,
     signers::{ed25519::Ed25519Verifier, Verifier},
-    types::Ed25519PubKey,
+    types::{Ed25519PubKey, ValidatorKey},
     Blake2b256,
 };
 use fr_state::{
@@ -678,7 +678,8 @@ impl GuaranteesXtValidator {
             .get_validator_ed25519_key(credential.validator_index)
             .ok_or(XtError::InvalidValidatorIndex)?;
 
-        if guarantor_public_key == &Ed25519PubKey::default() {
+        // A key equal to the null key `K_0` in `M` or `M*` belongs to an offender replaced by `Φ`
+        if guarantor_public_key == &ValidatorKey::NULL.ed25519 {
             return Err(XtError::BannedValidator(credential.validator_index));
         }
 

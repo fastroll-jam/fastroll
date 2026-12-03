@@ -36,11 +36,13 @@ pub trait ValidatorSet {
             .collect()
     }
 
+    /// Replaces the keys of the validators in `punish_set` with the null key `K_0` (`Φ` of the GP).
+    /// Returns whether any key was replaced.
     fn nullify_punished_validators(&mut self, punish_set: &[Ed25519PubKey]) -> bool {
         let mut has_punished = false;
         for validator in self.iter_mut() {
             if punish_set.contains(&validator.ed25519) {
-                *validator = ValidatorKey::default();
+                *validator = ValidatorKey::NULL;
                 has_punished = true;
             }
         }
