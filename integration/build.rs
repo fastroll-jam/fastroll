@@ -24,13 +24,20 @@ struct FuzzCampaign {
     gp_version: &'static str,
     /// Chain spec of the campaign traces.
     chain_spec: &'static str,
+    /// Reason to generate every trace of the campaign as an ignored test, e.g. a campaign of an earlier GP version.
+    ignored_reason: Option<&'static str>,
 }
 
 /// jam-fuzzing campaigns whose traces run as block-import conformance tests under their chain spec.
 const FUZZ_CAMPAIGNS: &[FuzzCampaign] = &[FuzzCampaign {
     gp_version: "0.8.0",
     chain_spec: "tiny",
+    ignored_reason: Some(FOLLOWS_GP_0_8_0),
 }];
+
+/// Reason of the jam-fuzzing 0.8.0 traces, which follow the GP 0.8.0 encodings, keys and host calls.
+const FOLLOWS_GP_0_8_0: &str =
+    "Trace follows GP 0.8.0, whose encodings, Bandersnatch keys and host calls differ from GP 0.8.1";
 
 /// Reason of the traces whose services call `bless` from a non-manager service.
 const BLESS_FROM_NON_MANAGER: &str =
@@ -41,11 +48,8 @@ const OFFENDER_NULLED_WITH_ZEROS: &str =
     "Trace follows GP 0.8.0 and nulls the Ed25519 key of an offender with zeros in the epoch mark, where the post-0.8.0 GP change #543 uses `0x02` followed by zeros";
 
 /// Block-import trace groups generated as ignored tests, with the reason.
-/// A group is a `traces/<group>` directory of jam-test-vectors, or `conformance` for the jam-fuzzing traces.
-const IGNORED_TRACE_GROUPS: &[(&str, &str)] = &[
-    ("fuzzy", BLESS_FROM_NON_MANAGER),
-    ("fuzzy_light", BLESS_FROM_NON_MANAGER),
-];
+/// A group is a `traces/<group>` directory of jam-test-vectors.
+const IGNORED_TRACE_GROUPS: &[(&str, &str)] = &[];
 
 /// jam-fuzzing traces generated as ignored tests, with the reason.
 /// e.g. a trace retired in `NEWS.md`, or one that deviates from the GP, follows a GP change made after the GP version of its campaign, or predates one that FastRoll implements.
@@ -267,8 +271,7 @@ fn write_fuzz_campaign_test_cases(campaign: &FuzzCampaign, test_case_contents: &
             "block_import_conformance_{}_{trace_name}",
             campaign.gp_version.replace('.', "_")
         );
-        let ignored_reason = find_reason(RETIRED_TRACES, trace_name)
-            .or_else(|| find_reason(IGNORED_TRACE_GROUPS, "conformance"));
+        let ignored_reason = find_reason(RETIRED_TRACES, trace_name).or(campaign.ignored_reason);
         write_fuzz_trace_test_case(&test_name, &trace_path, ignored_reason, test_case_contents);
     }
 }

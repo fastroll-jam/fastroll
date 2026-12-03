@@ -9,7 +9,6 @@ use fr_block::{
     },
 };
 use fr_common::EntropyHash;
-use fr_crypto::types::ValidatorKey;
 use fr_state::{
     cache::StateMut,
     error::StateManagerError,
@@ -22,7 +21,7 @@ use fr_state::{
 use fr_test_utils::{
     err_map::safrole::map_error_to_custom_code,
     generate_typed_tests,
-    stf_harness::{run_loaded_test_case, run_test_case, StateTransitionTest},
+    stf_harness::{run_test_case, StateTransitionTest},
 };
 use fr_transition::{
     error::TransitionError,
@@ -33,7 +32,7 @@ use fr_transition::{
         validators::{transition_active_set, transition_past_set},
     },
 };
-use std::{error::Error, path::Path, sync::Arc};
+use std::sync::Arc;
 
 struct SafroleTest;
 
@@ -300,10 +299,9 @@ generate_typed_tests! {
 
     // Success
     // On epoch change we recompute the ring commitment.
-    // One of the keys to be used is invalidated (zeroed out) because it belongs to the (posterior) offenders list.
+    // One of the keys to be used is replaced with the null key because it belongs to the (posterior) offenders list.
     // One of the keys is just invalid (i.e. it can't be decoded into a valid Bandersnatch point).
     // Both the invalid keys are replaced with the padding point during ring commitment computation.
-    #[ignore = "Vector follows GP 0.8.0 and nulls the Ed25519 key of an offender with zeros, where the post-0.8.0 GP change #543 uses `0x02` followed by zeros"]
     enact_epoch_change_with_padding_1: "enact-epoch-change-with-padding-1.json",
 
     // Success
@@ -329,9 +327,7 @@ generate_typed_tests! {
     enact_epoch_change_with_set_resize_4: "enact-epoch-change-with-set-resize-4.json",
 
     // Success
-    // Ticket on epoch change. One of the new keys belongs to the posterior offenders and is zeroed out.
-    // `test_tickets_with_new_offender_nulled_to_null_validator_key` runs it with the offender's Ed25519 key patched to `K_0`.
-    #[ignore = "Vector follows GP 0.8.0 and nulls the Ed25519 key of an offender with zeros, where the post-0.8.0 GP change #543 uses `0x02` followed by zeros"]
+    // Ticket on epoch change. One of the new keys belongs to the posterior offenders and is replaced with the null key.
     tickets_with_new_offender_nulled_1: "tickets-with-new-offender-nulled-1.json",
 
     // Fail
@@ -345,43 +341,4 @@ generate_typed_tests! {
     // Success
     // Same ticket. One accumulated id is above the ticket id and is removed to make space for it.
     ticket_retained_1: "ticket-retained-1.json",
-}
-
-/// Checks that `Φ(ι)` writes the null key `K_0` for an offender into `γ'_P` and the epoch mark.
-/// Runs `tickets-with-new-offender-nulled-1.json` with the offender's Ed25519 key in the expected `γ'_P` and epoch mark patched from zeros to `K_0` (GP #543).
-#[tokio::test]
-async fn test_tickets_with_new_offender_nulled_to_null_validator_key() -> Result<(), Box<dyn Error>>
-{
-    let mut test_case =
-        SafroleTest::load_test_case(Path::new("tickets-with-new-offender-nulled-1.json"));
-    let Output::ok(AsnOutputMarks {
-        epoch_mark: Some(expected_epoch_mark),
-        ..
-    }) = &mut test_case.output
-    else {
-        return Err("vector should expect an epoch mark".into());
-    };
-
-    // 0-based indices of the offenders in `ι`, which `Φ` nulls in `γ'_P`
-    let offender_indices: Vec<usize> = test_case
-        .pre_state
-        .iota
-        .0
-        .iter()
-        .enumerate()
-        .filter(|(_, key)| test_case.pre_state.post_offenders.contains(&key.ed25519))
-        .map(|(index, _)| index)
-        .collect();
-    assert!(
-        !offender_indices.is_empty(),
-        "vector should hold an offender in `ι`"
-    );
-
-    for index in offender_indices {
-        test_case.post_state.gamma_k.0[index].ed25519 = ValidatorKey::NULL.ed25519;
-        expected_epoch_mark.validators[index].ed25519 = ValidatorKey::NULL.ed25519;
-    }
-
-    run_loaded_test_case::<SafroleTest>(test_case).await?;
-    Ok(())
 }

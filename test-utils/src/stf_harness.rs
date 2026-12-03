@@ -92,18 +92,13 @@ pub trait StateTransitionTest: Send {
     }
 }
 
-/// Loads the test case in `filename` and runs it.
 pub async fn run_test_case<T: StateTransitionTest>(filename: &str) -> Result<(), TransitionError> {
-    let test_case = T::load_test_case(Path::new(filename));
-    run_loaded_test_case::<T>(test_case).await
-}
-
-/// Runs a test case that the caller loaded with `load_test_case`, e.g. a vector patched for a GP change made after its version.
-pub async fn run_loaded_test_case<T: StateTransitionTest>(
-    test_case: TestCase<T::Input, T::Output, T::State>,
-) -> Result<(), TransitionError> {
     // Config tracing subscriber
     setup_timed_tracing();
+
+    // load test case
+    let filename = PathBuf::from(filename);
+    let test_case = T::load_test_case(&filename);
 
     // init state manager and header db
     let _temp_dir = tempdir().unwrap();
