@@ -12,9 +12,9 @@ impl ChainSpec {
         ticket_contest_duration: 500,
         max_tickets_per_extrinsic: 16,
         guarantor_rotation_period: 10,
-        accumulation_gas_per_core: 10_000_000,
-        is_authorized_gas_per_work_package: 50_000_000,
-        refine_gas_per_work_package: 5_000_000_000,
-        accumulation_gas_all_cores: 3_500_000_000,
+        accumulation_gas_per_core: 47_000_000,
+        is_authorized_gas_per_work_package: 235_000_000,
+        refine_gas_per_work_package: 23_500_000_000,
+        accumulation_gas_all_cores: 16_450_000_000,
     };
 }
