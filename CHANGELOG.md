@@ -27,6 +27,7 @@ Notable changes to FastRoll, per release. The format is based on [Keep a Changel
 - [GP v0.8.1] Raise the maximum is-authorized code size `W_A` to 196,608 octets ([gavofyork/graypaper#557](https://github.com/gavofyork/graypaper/pull/557))
 - [GP v0.8.1] Decode the code metadata in `Y` as part of the standard program blob, and apply `W_A` and `W_C` to the whole blob ([gavofyork/graypaper#582](https://github.com/gavofyork/graypaper/pull/582))
 - [GP v0.8.1] Limit the preimages extrinsic to 256 items and `2^25` octets of preimage data ([gavofyork/graypaper#567](https://github.com/gavofyork/graypaper/pull/567))
+- [GP v0.8.1] Replace the keys of offenders with the null validator key `K_0`, whose Ed25519 part is `0x02` followed by zeros ([gavofyork/graypaper#543](https://github.com/gavofyork/graypaper/pull/543))
 - Rename the `fuzz` cargo feature to `allow-future-timeslots`, after the wall-clock timeslot check it skips (e.g. `--features "tiny,allow-future-timeslots"`)
 - Fail the build when more than one chain spec feature is enabled, instead of selecting `tiny` over `full`
 
