@@ -116,3 +116,29 @@ impl DevAccountsKeyMap {
         self.inner.get(pub_key)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fr_crypto::traits::SecretKey;
+    use std::error::Error;
+
+    #[test]
+    fn test_dev_account_bandersnatch_keys_derive_from_seeds() -> Result<(), Box<dyn Error>> {
+        let DevAccountsInfo {
+            alice,
+            bob,
+            carol,
+            david,
+            eve,
+            fergie,
+        } = load_dev_accounts();
+
+        for account in [alice, bob, carol, david, eve, fergie] {
+            let secret_key = BandersnatchSecretKey::from_seed(&account.seed)?;
+            assert_eq!(secret_key.0, account.bandersnatch_private);
+            assert_eq!(secret_key.public_key()?, account.bandersnatch_public);
+        }
+        Ok(())
+    }
+}
