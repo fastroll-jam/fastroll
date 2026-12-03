@@ -202,4 +202,8 @@ generate_typed_tests! {
     // Fail
     // Duplicate item.
     preimages_order_check_4: "preimages_order_check-4.json",
+
+    // Success
+    // Provide 256 solicited blobs for two services, the maximum number of items.
+    preimages_max_count_1: "preimages_max_count-1.json",
 }

@@ -538,15 +538,13 @@ generate_typed_tests! {
     // `designate` host call with the minimum validators set size.
     designate_with_invalid_count_2: "designate_with_invalid_count-2.json",
 
-    // `solicit` host call with a preimage length of 2^32. Rejected.
+    // `solicit` host call with a preimage length of 2^32-2. Rejected.
     preimage_len_bound_1: "preimage_len_bound-1.json",
 
-    // `solicit` host call with a preimage length of 2^32-1. The vector accepts it.
-    #[ignore = "GP deviation, the 0.8.0 vector accepts a preimage length of 2^32-1 where the post-0.8.0 GP change #542 returns HUH"]
+    // `solicit` host call with a preimage length of 2^32-3. Accepted.
     preimage_len_bound_2: "preimage_len_bound-2.json",
 
-    // `forget` host call for the unprovided preimage of length 2^32-1. The vector drops it.
-    #[ignore = "GP deviation, the 0.8.0 vector accepts a preimage length of 2^32-1 where the post-0.8.0 GP change #542 returns HUH"]
+    // `forget` host call for the unprovided preimage of length 2^32-3. Dropped.
     preimage_len_bound_3: "preimage_len_bound-3.json",
 
     // Service in the always-accumulate set, no reports.
@@ -567,14 +565,16 @@ generate_typed_tests! {
     assign_from_non_assigner_3: "assign_from_non_assigner-3.json",
 
     // `bless` host call from the designator, which is not the manager.
-    // The vector accepts it and hands the designate role over to another service.
-    // The call also passes an always-accumulate entry, which the vector ignores.
-    #[ignore = "GP deviation, bless from a non-manager that changes the always-accumulate services is accepted where the post-0.8.0 GP change #558 returns HUH"]
+    // It hands the designate role over to another service and adds an always-accumulate entry, which only the manager may change.
+    // Rejected with `HUH`.
     bless_from_non_manager_1: "bless_from_non_manager-1.json",
+
+    // The designator hands the designate role over to another service, and passes the current values of the other fields. Accepted.
+    bless_from_non_manager_2: "bless_from_non_manager-2.json",
 
     // The manager and the designator both change the designator in the same round.
     // The manager choice wins.
-    bless_from_non_manager_2: "bless_from_non_manager-2.json",
+    bless_from_non_manager_3: "bless_from_non_manager-3.json",
 
     // `upgrade` host call. Code hash and minimum gas requirements are replaced.
     upgrade_service_1: "upgrade_service-1.json",
