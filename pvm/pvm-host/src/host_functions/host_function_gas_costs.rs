@@ -39,10 +39,16 @@ pub const HISTORICAL_LOOKUP_BASE_GAS: UnsignedGas = 1125;
 pub const HISTORICAL_LOOKUP_GAS_PER_1024_OCTETS: UnsignedGas = 264;
 /// `M_E`: Gas cost of `export`.
 pub const EXPORT_GAS: UnsignedGas = 3521;
-/// `M_{M,c}`: Base gas cost of `machine`.
-pub const MACHINE_BASE_GAS: UnsignedGas = 1862;
-/// `M_{M,l}`: Gas cost of `machine` per 1024 octets of the program.
-pub const MACHINE_GAS_PER_1024_OCTETS: UnsignedGas = 112;
+/// `M_{Γ,m,c}`: Base gas cost of `compile` from memory.
+pub const COMPILE_FROM_MEMORY_BASE_GAS: UnsignedGas = 1862;
+/// `M_{Γ,m,l}`: Gas cost of `compile` from memory per 1024 octets.
+pub const COMPILE_FROM_MEMORY_GAS_PER_1024_OCTETS: UnsignedGas = 264;
+/// `M_{Γ,d,c}`: Base gas cost of `compile` from a historical preimage.
+pub const COMPILE_FROM_PREIMAGE_BASE_GAS: UnsignedGas = 1862;
+/// `M_{Γ,d,l}`: Gas cost of `compile` from a historical preimage per 1024 octets.
+pub const COMPILE_FROM_PREIMAGE_GAS_PER_1024_OCTETS: UnsignedGas = 366;
+/// `M_M`: Gas cost of `machine`.
+pub const MACHINE_GAS: UnsignedGas = 1862;
 /// `M_{P,c}`: Base gas cost of `peek`.
 pub const PEEK_BASE_GAS: UnsignedGas = 377;
 /// `M_{P,l}`: Gas cost of `peek` per 1024 octets.
@@ -143,6 +149,22 @@ pub fn fetch_gas(data_id: RegValue, size: RegValue) -> UnsignedGas {
     }
 }
 
+/// Computes the gas of `compile` for the mode `m` (`r7`) and the size `l` (`r9`).
+pub fn compile_gas(mode: RegValue, size: RegValue) -> UnsignedGas {
+    let (base_gas, gas_per_1024_octets) = match mode {
+        0 => (
+            COMPILE_FROM_MEMORY_BASE_GAS,
+            COMPILE_FROM_MEMORY_GAS_PER_1024_OCTETS,
+        ),
+        1 => (
+            COMPILE_FROM_PREIMAGE_BASE_GAS,
+            COMPILE_FROM_PREIMAGE_GAS_PER_1024_OCTETS,
+        ),
+        _ => return COMPILE_FROM_MEMORY_BASE_GAS,
+    };
+    base_gas.saturating_add(memory_sized_gas(gas_per_1024_octets, size))
+}
+
 /// Computes the gas of `pages` for the mode `r` (`r10`) and the page count `c` (`r9`).
 pub fn pages_gas(mode: RegValue, page_count: RegValue) -> UnsignedGas {
     let (base_gas, gas_per_page) = match mode {
@@ -182,6 +204,14 @@ mod tests {
         assert_eq!(fetch_gas(15, 1), 355 + 1);
         assert_eq!(fetch_gas(16, 1 << 20), 80, "unknown data id");
         assert_eq!(fetch_gas(RegValue::MAX, 1 << 20), 80, "unknown data id");
+    }
+
+    #[test]
+    fn test_compile_gas_by_mode() {
+        assert_eq!(compile_gas(0, 1025), 1862 + 265, "from memory");
+        assert_eq!(compile_gas(1, 1025), 1862 + 367, "from a preimage");
+        assert_eq!(compile_gas(2, 1025), 1862, "unknown mode");
+        assert_eq!(compile_gas(1 << 32, 1025), 1862, "unknown mode");
     }
 
     #[test]

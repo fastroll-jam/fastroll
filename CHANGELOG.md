@@ -33,6 +33,7 @@ Notable changes to FastRoll, per release. The format is based on [Keep a Changel
 - [GP v0.8.1] Remove the parent hash from assurances, whose signature still binds them to the parent block ([gavofyork/graypaper#562](https://github.com/gavofyork/graypaper/pull/562))
 - [GP v0.8.1] Encode the validator statistics as variable-length naturals, and count preimage octets in 64 bits ([gavofyork/graypaper#564](https://github.com/gavofyork/graypaper/pull/564))
 - [GP v0.8.1] Move to draft 35 of the Bandersnatch VRF specification with the Thin VRF for block seals and entropy source signatures, which changes VRF outputs, ring roots, ticket proofs and the keys derived from seeds, and with them the genesis hash of `node run` ([gavofyork/graypaper#550](https://github.com/gavofyork/graypaper/pull/550))
+- [GP v0.8.1] Add the `compile` host call, which compiles a program into a module that `machine` instantiates and `expunge` can remove, and renumber the host calls from `machine` to `provide` ([gavofyork/graypaper#530](https://github.com/gavofyork/graypaper/pull/530))
 - Rename the `fuzz` cargo feature to `allow-future-timeslots`, after the wall-clock timeslot check it skips (e.g. `--features "tiny,allow-future-timeslots"`)
 - Fail the build when more than one chain spec feature is enabled, instead of selecting `tiny` over `full`
 

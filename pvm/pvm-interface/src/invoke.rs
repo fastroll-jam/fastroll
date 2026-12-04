@@ -156,6 +156,7 @@ impl InvocationType {
                         | HostCallType::FETCH
                         | HostCallType::HISTORICAL_LOOKUP
                         | HostCallType::EXPORT
+                        | HostCallType::COMPILE
                         | HostCallType::MACHINE
                         | HostCallType::PEEK
                         | HostCallType::POKE
@@ -433,6 +434,15 @@ impl PVMInterface {
             HostCallType::EXPORT => {
                 RefineHostFunction::<StateManager>::host_export(&pvm.state, context)?
             }
+            HostCallType::COMPILE => {
+                RefineHostFunction::<StateManager>::host_compile(
+                    service_id,
+                    &pvm.state,
+                    context,
+                    state_manager,
+                )
+                .await?
+            }
             HostCallType::MACHINE => {
                 RefineHostFunction::<StateManager>::host_machine(&pvm.state, context)?
             }
@@ -551,8 +561,11 @@ mod tests {
     use fr_codec::prelude::*;
     use fr_common::workloads::WorkPackage;
     use fr_pvm_core::program::instruction::opcode::Opcode;
-    use fr_pvm_host::context::IsAuthorizedHostContext;
-    use fr_pvm_types::invoke_args::IsAuthorizedInvokeArgs;
+    use fr_pvm_host::{
+        context::{IsAuthorizedHostContext, RefineHostContext},
+        host_functions::host_function_gas_costs::{compile_gas, UNKNOWN_HOST_CALL_GAS},
+    };
+    use fr_pvm_types::invoke_args::{IsAuthorizedInvokeArgs, RefineInvokeArgs};
     use fr_state::test_utils::init_db_and_manager;
     use std::error::Error;
 
@@ -578,6 +591,19 @@ mod tests {
         code_blob.extend(code);
         // Instructions start at 0 and 10
         code_blob.extend([0b1, 0b100]);
+        code_blob
+    }
+
+    /// Encodes a code blob of `load_imm r7, 0`, `load_imm r9, 1024`, `ecalli 9` and `trap`.
+    fn compile_1024_octets_code_blob() -> Vec<u8> {
+        let mut code = vec![Opcode::LOAD_IMM as u8, 7];
+        code.extend([Opcode::LOAD_IMM as u8, 9, 0x00, 0x04]);
+        code.extend([Opcode::ECALLI as u8, 9]);
+        code.push(Opcode::TRAP as u8);
+        let mut code_blob = vec![0, 0, code.len() as u8];
+        code_blob.extend(code);
+        // Instructions start at 0, 2, 6 and 8
+        code_blob.extend([0b0100_0101, 0b1]);
         code_blob
     }
 
@@ -687,6 +713,53 @@ mod tests {
             result.output,
             PVMInvocationOutput::OutputUnavailable
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_invoke_with_args_runs_compile_only_in_refine() -> Result<(), Box<dyn Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let (_header_db, state_manager) = init_db_and_manager(temp_dir.path().join("db"));
+        let state_manager = Arc::new(state_manager);
+        // `compile` from memory with a size of 1024, whose gas no other host call has
+        let program = standard_program(&compile_1024_octets_code_blob())?;
+
+        let mut gas_used_by_invocation = Vec::new();
+        for (invocation_type, mut context) in [
+            (
+                InvocationType::Refine,
+                InvocationContext::X_R(RefineHostContext::new_with_invoke_args(
+                    RefineInvokeArgs::default(),
+                )),
+            ),
+            (
+                InvocationType::IsAuthorized,
+                InvocationContext::X_I(IsAuthorizedHostContext::new(IsAuthorizedInvokeArgs {
+                    package: WorkPackage::default(),
+                    core_idx: 0,
+                })),
+            ),
+        ] {
+            let result = PVMInterface::invoke_with_args(
+                state_manager.clone(),
+                0,
+                &program,
+                &invocation_type,
+                0,
+                10_000,
+                &[],
+                &mut context,
+                None,
+            )
+            .await?;
+            gas_used_by_invocation.push(result.gas_used);
+        }
+
+        // Both invocations charge the same basic block, so the rest is the charge of the host call
+        assert_eq!(
+            gas_used_by_invocation[0] - gas_used_by_invocation[1],
+            compile_gas(0, 1024) - UNKNOWN_HOST_CALL_GAS
+        );
         Ok(())
     }
 }

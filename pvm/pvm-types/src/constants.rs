@@ -22,6 +22,9 @@ pub const STANDARD_PROGRAM_SIZE_LIMIT: usize = 1 << 32;
 /// Maximum number of inner PVM instances that a refine invocation holds at once.
 pub const MAX_INNER_PVM_INSTANCES: usize = 63;
 
+/// Maximum number of module handles that the program modules and inner PVM instances of a refine invocation use at once.
+pub const MAX_MODULE_HANDLES_IN_USE: usize = 128;
+
 /// `Z_A`: The PVM dynamic address alignment factor.
 pub const JUMP_ALIGNMENT: usize = 2;
 

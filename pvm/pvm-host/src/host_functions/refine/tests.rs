@@ -6,163 +6,648 @@ use crate::{
         test_utils::{InvocationContextBuilder, MockStateManager, VMStateBuilder},
         HostCallResult, HostCallReturnCode,
     },
-    inner_vm::InnerPVM,
+    inner_vm::{InnerPVM, ProgramModule},
 };
-use fr_common::{utils::tracing::setup_tracing, SignedGas, UnsignedGas};
-use fr_pvm_core::state::state_change::HostCallVMStateChange;
+use fr_common::{utils::tracing::setup_tracing, ServiceId, SignedGas, TimeslotIndex, UnsignedGas};
+use fr_pvm_core::state::{state_change::HostCallVMStateChange, vm_state::VMState};
 use fr_pvm_types::{
     common::{MemAddress, RegValue},
-    constants::{INIT_ZONE_SIZE, MAX_INNER_PVM_INSTANCES, PAGE_SIZE},
+    constants::{INIT_ZONE_SIZE, MAX_INNER_PVM_INSTANCES, MAX_MODULE_HANDLES_IN_USE, PAGE_SIZE},
     exit_reason::ExitReason,
 };
-use std::{error::Error, ops::Range};
+use std::{error::Error, sync::Arc};
+
+/// A program with an empty jump table and a single `trap` instruction.
+const SINGLE_TRAP: [u8; 5] = [0, 0, 1, 0, 1];
+
+/// A program of a single `unlikely`, which does not end a basic block, so `deblob` fails.
+const SINGLE_UNLIKELY: [u8; 5] = [0, 0, 1, 2, 1];
+
+/// A program whose only basic block is `ecalli 0` followed by `trap`.
+/// `|j| = 0`, `z = 0`, `|c| = 3`, `c = [ecalli, 0, trap]`, `k = 0b101`
+const ECALLI_THEN_TRAP: [u8; 7] = [0, 0, 3, 10, 0, 0, 0b101];
+
+fn program_modules(
+    program_code: &[u8],
+    module_count: usize,
+) -> Result<Vec<ProgramModule>, Box<dyn Error>> {
+    let module = ProgramModule::compile(program_code)?;
+    Ok(vec![module; module_count])
+}
+
+/// Instantiates `program_code` at pc 0, as if it were the module of handle 0.
+fn inner_pvm(program_code: &[u8]) -> Result<InnerPVM, Box<dyn Error>> {
+    let module = ProgramModule::compile(program_code)?;
+    Ok(InnerPVM::instantiate(&module, 0, 0)?)
+}
+
+/// Returns the result of a host call that writes `r7` only.
+fn continue_result(r7: RegValue, gas_charge: UnsignedGas) -> HostCallResult {
+    HostCallResult {
+        exit_reason: ExitReason::Continue,
+        vm_change: HostCallVMStateChange {
+            gas_charge,
+            r7_write: Some(r7),
+            r8_write: None,
+            memory_write: None,
+            writable_pages: None,
+        },
+    }
+}
+
+/// Runs `machine` with the module handle `h` and the initial pc `i`.
+fn machine(
+    context: &mut InvocationContext<MockStateManager>,
+    module_handle: RegValue,
+    initial_pc: RegValue,
+) -> Result<HostCallResult, Box<dyn Error>> {
+    machine_from_host_gas(context, module_handle, initial_pc, 100_000)
+}
+
+/// Runs `machine` from a host VM with `gas_counter`.
+fn machine_from_host_gas(
+    context: &mut InvocationContext<MockStateManager>,
+    module_handle: RegValue,
+    initial_pc: RegValue,
+    gas_counter: SignedGas,
+) -> Result<HostCallResult, Box<dyn Error>> {
+    let vm = VMStateBuilder::builder()
+        .with_gas_counter(gas_counter)
+        .with_reg(7, module_handle)
+        .with_reg(8, initial_pc)
+        .build();
+    Ok(RefineHostFunction::<MockStateManager>::host_machine(
+        &vm, context,
+    )?)
+}
+
+/// Runs `expunge` with the mode `m` and the inner VM id or module handle `n`.
+fn expunge(
+    context: &mut InvocationContext<MockStateManager>,
+    mode: RegValue,
+    id: RegValue,
+) -> Result<HostCallResult, Box<dyn Error>> {
+    let vm = VMStateBuilder::builder()
+        .with_gas_counter(100_000)
+        .with_reg(7, mode)
+        .with_reg(8, id)
+        .build();
+    Ok(RefineHostFunction::<MockStateManager>::host_expunge(
+        &vm, context,
+    )?)
+}
+
+/// Runs `expunge` on an inner VM.
+fn expunge_inner_pvm(
+    context: &mut InvocationContext<MockStateManager>,
+    inner_pvm_id: usize,
+) -> Result<HostCallResult, Box<dyn Error>> {
+    expunge(context, 0, inner_pvm_id as RegValue)
+}
+
+/// Runs `expunge` on a program module.
+fn expunge_module(
+    context: &mut InvocationContext<MockStateManager>,
+    module_handle: usize,
+) -> Result<HostCallResult, Box<dyn Error>> {
+    expunge(context, 1, module_handle as RegValue)
+}
+
+mod compile_tests {
+    use super::*;
+    use fr_common::{ByteArray, Hash32};
+
+    const REFINE_SERVICE_ID: ServiceId = 1;
+    const OTHER_SERVICE_ID: ServiceId = 2;
+    const LOOKUP_ANCHOR_TIMESLOT: TimeslotIndex = 100;
+    const PREIMAGE_HASH: Hash32 = ByteArray([7; 32]);
+
+    /// Offset of the only readable page, which holds the program or the preimage hash
+    const READABLE_PAGE_OFFSET: MemAddress = (INIT_ZONE_SIZE + PAGE_SIZE) as MemAddress;
+
+    /// Arguments of `compile` in `r7` to `r11`.
+    #[derive(Clone, Copy)]
+    struct CompileArgs {
+        mode: RegValue,
+        mem_offset: RegValue,
+        size: RegValue,
+        preimage_offset: RegValue,
+        service_id: RegValue,
+    }
+
+    impl CompileArgs {
+        fn from_memory(size: usize) -> Self {
+            Self {
+                mode: 0,
+                mem_offset: READABLE_PAGE_OFFSET as RegValue,
+                size: size as RegValue,
+                preimage_offset: 0,
+                service_id: RegValue::MAX,
+            }
+        }
+
+        fn from_preimage(preimage_offset: usize, size: usize, service_id: RegValue) -> Self {
+            Self {
+                mode: 1,
+                mem_offset: READABLE_PAGE_OFFSET as RegValue,
+                size: size as RegValue,
+                preimage_offset: preimage_offset as RegValue,
+                service_id,
+            }
+        }
+
+        fn vm_state(
+            &self,
+            readable_page_data: &[u8],
+            gas_counter: SignedGas,
+        ) -> Result<VMState, Box<dyn Error>> {
+            Ok(VMStateBuilder::builder()
+                .with_gas_counter(gas_counter)
+                .with_reg(7, self.mode)
+                .with_reg(8, self.mem_offset)
+                .with_reg(9, self.size)
+                .with_reg(10, self.preimage_offset)
+                .with_reg(11, self.service_id)
+                .with_mem_data(READABLE_PAGE_OFFSET, readable_page_data)?
+                .with_mem_readable_range(
+                    READABLE_PAGE_OFFSET..READABLE_PAGE_OFFSET + PAGE_SIZE as MemAddress,
+                )?
+                .build())
+        }
+    }
+
+    /// Runs `compile` from memory on `program_code`.
+    async fn compile_from_memory(
+        context: &mut InvocationContext<MockStateManager>,
+        program_code: &[u8],
+    ) -> Result<HostCallResult, Box<dyn Error>> {
+        compile(
+            context,
+            CompileArgs::from_memory(program_code.len()),
+            program_code,
+        )
+        .await
+    }
+
+    /// Runs `compile` with `readable_page_data` at the start of the only readable page.
+    async fn compile(
+        context: &mut InvocationContext<MockStateManager>,
+        args: CompileArgs,
+        readable_page_data: &[u8],
+    ) -> Result<HostCallResult, Box<dyn Error>> {
+        compile_from_host_gas(context, args, readable_page_data, 100_000).await
+    }
+
+    /// Runs `compile` from a host VM with `gas_counter`.
+    async fn compile_from_host_gas(
+        context: &mut InvocationContext<MockStateManager>,
+        args: CompileArgs,
+        readable_page_data: &[u8],
+        gas_counter: SignedGas,
+    ) -> Result<HostCallResult, Box<dyn Error>> {
+        Ok(RefineHostFunction::<MockStateManager>::host_compile(
+            REFINE_SERVICE_ID,
+            &args.vm_state(readable_page_data, gas_counter)?,
+            context,
+            Arc::new(state_provider()),
+        )
+        .await?)
+    }
+
+    /// Two accounts whose historical preimages of `PREIMAGE_HASH` hold a program after two other octets.
+    fn state_provider() -> MockStateManager {
+        let preimage = |program: &[u8]| [&[0xFF, 0xFF], program].concat();
+        MockStateManager::builder()
+            .with_empty_account(REFINE_SERVICE_ID)
+            .with_historical_preimage(
+                REFINE_SERVICE_ID,
+                LOOKUP_ANCHOR_TIMESLOT,
+                PREIMAGE_HASH,
+                preimage(&SINGLE_TRAP),
+            )
+            .with_empty_account(OTHER_SERVICE_ID)
+            .with_historical_preimage(
+                OTHER_SERVICE_ID,
+                LOOKUP_ANCHOR_TIMESLOT,
+                PREIMAGE_HASH,
+                preimage(&ECALLI_THEN_TRAP),
+            )
+    }
+
+    fn context_with_modules(
+        module_count: usize,
+    ) -> Result<InvocationContext<MockStateManager>, Box<dyn Error>> {
+        Ok(InvocationContextBuilder::refine_context_builder()
+            .with_lookup_anchor_timeslot(LOOKUP_ANCHOR_TIMESLOT)
+            .with_program_modules(program_modules(&SINGLE_TRAP, module_count)?)
+            .build())
+    }
+
+    fn module_count(context: &mut InvocationContext<MockStateManager>) -> usize {
+        context.get_refine_x().unwrap().program_modules.len()
+    }
+
+    /// Returns the instruction data `c` of the module.
+    fn module_instructions(
+        context: &mut InvocationContext<MockStateManager>,
+        module_handle: usize,
+    ) -> Vec<u8> {
+        context.get_refine_x().unwrap().program_modules[&module_handle]
+            .program_state
+            .instructions
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn test_compile_from_memory_successful() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        let mut context = context_with_modules(1)?;
+
+        let res = compile_from_memory(&mut context, &ECALLI_THEN_TRAP).await?;
+
+        let gas = COMPILE_FROM_MEMORY_BASE_GAS
+            + memory_sized_gas(
+                COMPILE_FROM_MEMORY_GAS_PER_1024_OCTETS,
+                ECALLI_THEN_TRAP.len() as RegValue,
+            );
+        assert_eq!(res, continue_result(1, gas));
+        assert_eq!(module_instructions(&mut context, 1), vec![10, 0, 0]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_compile_from_historical_preimage_successful() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        // A size past the end of the preimage is cut down to it, but is charged in full.
+        // Only the 32 octets of the hash have to be readable, not the size.
+        let size = PAGE_SIZE + 1;
+        let gas = COMPILE_FROM_PREIMAGE_BASE_GAS
+            + memory_sized_gas(COMPILE_FROM_PREIMAGE_GAS_PER_1024_OCTETS, size as RegValue);
+
+        for (service_id, expected_instructions) in [
+            (RegValue::MAX, vec![0]),
+            (OTHER_SERVICE_ID as RegValue, vec![10, 0, 0]),
+        ] {
+            let mut context = context_with_modules(0)?;
+            let args = CompileArgs::from_preimage(2, size, service_id);
+            let res = compile(&mut context, args, &*PREIMAGE_HASH).await?;
+            assert_eq!(res, continue_result(0, gas));
+            assert_eq!(module_instructions(&mut context, 0), expected_instructions);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_compile_takes_exact_preimage_range() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        let program_size = SINGLE_TRAP.len();
+        // One octet short at either end leaves an invalid program
+        for (preimage_offset, size, is_valid_program) in [
+            (2, program_size, true),
+            (2, program_size - 1, false),
+            (3, program_size, false),
+        ] {
+            let mut context = context_with_modules(0)?;
+            let args = CompileArgs::from_preimage(preimage_offset, size, RegValue::MAX);
+            let res = compile(&mut context, args, &*PREIMAGE_HASH).await?;
+            let r7 = if is_valid_program {
+                0
+            } else {
+                HostCallReturnCode::HUH as RegValue
+            };
+            assert_eq!(res.vm_change.r7_write, Some(r7));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_compile_none_without_historical_preimage() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        let unknown_hash = Hash32::new([8; 32]);
+        for (description, service_id, lookup_anchor_timeslot, preimage_hash) in [
+            ("unknown account", 3, LOOKUP_ANCHOR_TIMESLOT, PREIMAGE_HASH),
+            (
+                "account id of `2^32 + 1`, whose low 32 bits name the refining service",
+                (1 << 32) + REFINE_SERVICE_ID as RegValue,
+                LOOKUP_ANCHOR_TIMESLOT,
+                PREIMAGE_HASH,
+            ),
+            (
+                "unknown preimage",
+                RegValue::MAX,
+                LOOKUP_ANCHOR_TIMESLOT,
+                unknown_hash,
+            ),
+            (
+                "preimage unavailable at the lookup anchor",
+                RegValue::MAX,
+                LOOKUP_ANCHOR_TIMESLOT + 1,
+                PREIMAGE_HASH,
+            ),
+        ] {
+            let mut context = InvocationContextBuilder::refine_context_builder()
+                .with_lookup_anchor_timeslot(lookup_anchor_timeslot)
+                .build();
+            let args = CompileArgs::from_preimage(2, SINGLE_TRAP.len(), service_id);
+            let res = compile(&mut context, args, &*preimage_hash).await?;
+            assert_eq!(
+                res,
+                continue_result(
+                    HostCallReturnCode::NONE as RegValue,
+                    compile_gas(args.mode, args.size)
+                ),
+                "{description}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_compile_panics_on_unreadable_memory() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        let unreadable_page_offset = READABLE_PAGE_OFFSET as RegValue + PAGE_SIZE as RegValue;
+        let from_memory = CompileArgs::from_memory(SINGLE_TRAP.len());
+        let from_preimage = CompileArgs::from_preimage(2, SINGLE_TRAP.len(), RegValue::MAX);
+        for (description, args) in [
+            (
+                "last octet of the program",
+                CompileArgs {
+                    mem_offset: unreadable_page_offset - from_memory.size + 1,
+                    ..from_memory
+                },
+            ),
+            (
+                "program at `2^32`",
+                CompileArgs {
+                    mem_offset: 1 << 32,
+                    ..from_memory
+                },
+            ),
+            (
+                "last octet of the preimage hash",
+                CompileArgs {
+                    mem_offset: unreadable_page_offset - 31,
+                    ..from_preimage
+                },
+            ),
+            (
+                "preimage hash of a lookup without an account",
+                CompileArgs {
+                    mem_offset: unreadable_page_offset,
+                    service_id: 3,
+                    ..from_preimage
+                },
+            ),
+        ] {
+            let mut context = context_with_modules(0)?;
+            let res = compile(&mut context, args, &SINGLE_TRAP).await?;
+            assert_eq!(
+                res,
+                HostCallResult::panic_with_gas(compile_gas(args.mode, args.size)),
+                "{description}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_compile_huh_without_valid_program() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        for (description, args, readable_page_data) in [
+            (
+                "`deblob` fails on the program",
+                CompileArgs::from_memory(SINGLE_UNLIKELY.len()),
+                &SINGLE_UNLIKELY[..],
+            ),
+            (
+                "empty program, since an empty range is readable at `2^32`",
+                CompileArgs {
+                    mem_offset: 1 << 32,
+                    ..CompileArgs::from_memory(0)
+                },
+                &SINGLE_TRAP[..],
+            ),
+            (
+                "empty program, since the offset is past the preimage",
+                CompileArgs::from_preimage(1024, SINGLE_TRAP.len(), RegValue::MAX),
+                &*PREIMAGE_HASH,
+            ),
+            (
+                "unknown mode, which reads no memory",
+                CompileArgs {
+                    mode: 2,
+                    mem_offset: 1 << 32,
+                    ..CompileArgs::from_memory(SINGLE_TRAP.len())
+                },
+                &SINGLE_TRAP[..],
+            ),
+            (
+                "unknown mode of `2^32`, whose low 32 bits are the mode 0",
+                CompileArgs {
+                    mode: 1 << 32,
+                    ..CompileArgs::from_memory(SINGLE_TRAP.len())
+                },
+                &SINGLE_TRAP[..],
+            ),
+        ] {
+            let mut context = context_with_modules(0)?;
+            let res = compile(&mut context, args, readable_page_data).await?;
+            assert_eq!(
+                res,
+                continue_result(
+                    HostCallReturnCode::HUH as RegValue,
+                    compile_gas(args.mode, args.size)
+                ),
+                "{description}"
+            );
+            assert_eq!(module_count(&mut context), 0, "{description}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_compile_oog_one_gas_short() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        let from_memory = CompileArgs::from_memory(SINGLE_TRAP.len());
+        let from_preimage = CompileArgs::from_preimage(2, SINGLE_TRAP.len(), RegValue::MAX);
+        for (args, readable_page_data) in [
+            (from_memory, &SINGLE_TRAP[..]),
+            (from_preimage, &*PREIMAGE_HASH),
+        ] {
+            let mut context = context_with_modules(0)?;
+            let gas = compile_gas(args.mode, args.size);
+
+            // One gas short consumes the remaining gas and compiles nothing
+            let gas_counter = gas as SignedGas - 1;
+            let res =
+                compile_from_host_gas(&mut context, args, readable_page_data, gas_counter).await?;
+            assert_eq!(res, HostCallResult::out_of_gas_with_gas(gas - 1));
+            assert_eq!(module_count(&mut context), 0);
+
+            let gas_counter = gas as SignedGas;
+            let res =
+                compile_from_host_gas(&mut context, args, readable_page_data, gas_counter).await?;
+            assert_eq!(res, continue_result(0, gas));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_compile_full_at_module_handle_limit() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        let mut context = context_with_modules(MAX_MODULE_HANDLES_IN_USE - 1)?;
+        // Two inner VMs of module 5 use its handle once more each, which does not count again
+        machine(&mut context, 5, 0)?;
+        machine(&mut context, 5, 0)?;
+
+        let gas = compile_gas(0, SINGLE_TRAP.len() as RegValue);
+        let full_result = continue_result(HostCallReturnCode::FULL as RegValue, gas);
+        let res = compile_from_memory(&mut context, &SINGLE_TRAP).await?;
+        assert_eq!(
+            res,
+            continue_result(MAX_MODULE_HANDLES_IN_USE as RegValue - 1, gas)
+        );
+        let res = compile_from_memory(&mut context, &SINGLE_TRAP).await?;
+        assert_eq!(res, full_result, "every handle has a module");
+
+        // Handle 5 stays in use until no inner VM holds it
+        expunge_module(&mut context, 5)?;
+        let res = compile_from_memory(&mut context, &SINGLE_TRAP).await?;
+        assert_eq!(res, full_result, "two inner VMs hold handle 5");
+        expunge_inner_pvm(&mut context, 0)?;
+        let res = compile_from_memory(&mut context, &SINGLE_TRAP).await?;
+        assert_eq!(res, full_result, "one inner VM holds handle 5");
+        expunge_inner_pvm(&mut context, 1)?;
+        let res = compile_from_memory(&mut context, &SINGLE_TRAP).await?;
+        assert_eq!(res, continue_result(5, gas));
+        assert_eq!(module_count(&mut context), MAX_MODULE_HANDLES_IN_USE);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_compile_full_precedes_mem_not_readable_panic() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        let mut context = context_with_modules(MAX_MODULE_HANDLES_IN_USE)?;
+        let args = CompileArgs {
+            mem_offset: 1 << 32,
+            ..CompileArgs::from_memory(SINGLE_TRAP.len())
+        };
+
+        let res = compile(&mut context, args, &SINGLE_TRAP).await?;
+        assert_eq!(
+            res,
+            continue_result(
+                HostCallReturnCode::FULL as RegValue,
+                compile_gas(args.mode, args.size)
+            )
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_compile_reuses_smallest_handle_not_in_use() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        // Modules of handles 0, 1 and 2, and an inner VM of module 0
+        let mut context = context_with_modules(3)?;
+        machine(&mut context, 0, 0)?;
+        expunge_module(&mut context, 0)?;
+        expunge_module(&mut context, 1)?;
+
+        // The inner VM holds handle 0, so `compile` skips it and `machine` does not know it
+        let gas = compile_gas(0, SINGLE_TRAP.len() as RegValue);
+        let res = compile_from_memory(&mut context, &SINGLE_TRAP).await?;
+        assert_eq!(res, continue_result(1, gas));
+        let res = compile_from_memory(&mut context, &SINGLE_TRAP).await?;
+        assert_eq!(res, continue_result(3, gas));
+        let res = machine(&mut context, 0, 0)?;
+        assert_eq!(
+            res,
+            continue_result(HostCallReturnCode::WHO as RegValue, MACHINE_GAS)
+        );
+
+        // Expunging the inner VM frees handle 0
+        expunge_inner_pvm(&mut context, 0)?;
+        let res = compile_from_memory(&mut context, &SINGLE_TRAP).await?;
+        assert_eq!(res, continue_result(0, gas));
+        Ok(())
+    }
+}
 
 mod machine_tests {
     use super::*;
 
-    struct MachineTestFixture {
-        program_offset: MemAddress,
-        // a blob with an empty jump table and a single `trap` instruction
-        program: Vec<u8>,
-        initial_pc: RegValue,
-        mem_readable_range: Range<MemAddress>,
+    /// Handle of the module that `machine` instantiates. The module of handle 0 is another program
+    const MODULE_HANDLE: usize = 1;
+
+    /// Builds a refine context with modules 0 (`ECALLI_THEN_TRAP`) and `MODULE_HANDLE` (`program_code`).
+    fn context_with_inner_pvms(
+        program_code: &[u8],
+        inner_pvm_count: usize,
+    ) -> Result<InvocationContext<MockStateManager>, Box<dyn Error>> {
+        Ok(InvocationContextBuilder::refine_context_builder()
+            .with_program_modules(vec![
+                ProgramModule::compile(&ECALLI_THEN_TRAP)?,
+                ProgramModule::compile(program_code)?,
+            ])
+            .with_inner_pvm_instances(vec![inner_pvm(program_code)?; inner_pvm_count])
+            .build())
     }
 
-    impl Default for MachineTestFixture {
-        fn default() -> Self {
-            Self::new(vec![0, 0, 1, 0, 1], 0)
-        }
-    }
-
-    impl MachineTestFixture {
-        /// Gas usage `g` of `machine` for the program size `r8`.
-        fn gas(&self) -> UnsignedGas {
-            MACHINE_BASE_GAS
-                + memory_sized_gas(MACHINE_GAS_PER_1024_OCTETS, self.program.len() as RegValue)
-        }
-
-        fn new(program: Vec<u8>, initial_pc: RegValue) -> Self {
-            let program_offset = (INIT_ZONE_SIZE + PAGE_SIZE) as MemAddress;
-            let mem_readable_range = program_offset..program_offset + program.len() as MemAddress;
-            Self {
-                program_offset,
-                program,
-                initial_pc,
-                mem_readable_range,
-            }
-        }
-
-        fn prepare_vm_builder(&self) -> Result<VMStateBuilder, Box<dyn Error>> {
-            VMStateBuilder::builder()
-                .with_gas_counter(100_000)
-                .with_reg(7, self.program_offset)
-                .with_reg(8, self.program.len() as RegValue)
-                .with_reg(9, self.initial_pc)
-                .with_mem_data(self.program_offset, &self.program)
-        }
-
-        fn prepare_invocation_context(
-            &self,
-            existing_inner_pvm_count: usize,
-        ) -> Result<InvocationContext<MockStateManager>, Box<dyn Error>> {
-            let existing_inner_pvms = (0..existing_inner_pvm_count)
-                .map(|_| InnerPVM::load(&self.program, 0))
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(InvocationContextBuilder::refine_context_builder()
-                .with_inner_pvm_instances(existing_inner_pvms)
-                .build())
-        }
-
-        fn host_call_result_successful(&self, inner_pvm_id: usize) -> HostCallResult {
-            HostCallResult {
-                exit_reason: ExitReason::Continue,
-                vm_change: HostCallVMStateChange {
-                    gas_charge: self.gas(),
-                    r7_write: Some(inner_pvm_id as RegValue),
-                    r8_write: None,
-                    memory_write: None,
-                    writable_pages: None,
-                },
-            }
-        }
-
-        fn host_call_result_huh(&self) -> HostCallResult {
-            HostCallResult {
-                exit_reason: ExitReason::Continue,
-                vm_change: HostCallVMStateChange {
-                    gas_charge: self.gas(),
-                    r7_write: Some(HostCallReturnCode::HUH as RegValue),
-                    r8_write: None,
-                    memory_write: None,
-                    writable_pages: None,
-                },
-            }
-        }
-
-        fn host_call_result_full(&self) -> HostCallResult {
-            HostCallResult {
-                exit_reason: ExitReason::Continue,
-                vm_change: HostCallVMStateChange {
-                    gas_charge: self.gas(),
-                    r7_write: Some(HostCallReturnCode::FULL as RegValue),
-                    r8_write: None,
-                    memory_write: None,
-                    writable_pages: None,
-                },
-            }
-        }
+    fn error_result(code: HostCallReturnCode) -> HostCallResult {
+        continue_result(code as RegValue, MACHINE_GAS)
     }
 
     #[test]
     fn test_machine_successful_below_inner_pvm_limit() -> Result<(), Box<dyn Error>> {
         setup_tracing();
-        let fixture = MachineTestFixture::default();
-        let vm = fixture
-            .prepare_vm_builder()?
-            .with_mem_readable_range(fixture.mem_readable_range.clone())?
-            .build();
-        let mut context = fixture.prepare_invocation_context(MAX_INNER_PVM_INSTANCES - 1)?;
+        let mut context = context_with_inner_pvms(&SINGLE_TRAP, MAX_INNER_PVM_INSTANCES - 1)?;
 
         // Check host-call result
-        let res = RefineHostFunction::<MockStateManager>::host_machine(&vm, &mut context)?;
+        let res = machine(&mut context, MODULE_HANDLE as RegValue, 0)?;
         let new_inner_pvm_id = MAX_INNER_PVM_INSTANCES - 1;
-        assert_eq!(res, fixture.host_call_result_successful(new_inner_pvm_id));
+        assert_eq!(
+            res,
+            continue_result(new_inner_pvm_id as RegValue, MACHINE_GAS)
+        );
 
         // Check inner VMs after host-call
         let x = context.get_refine_x().unwrap();
         assert_eq!(x.pvm_instances.len(), MAX_INNER_PVM_INSTANCES);
         let new_inner_pvm = x.pvm_instances.get(&new_inner_pvm_id).unwrap();
-        // The fixture program is a single `trap`
+        // The program of the module is a single `trap`
         assert_eq!(new_inner_pvm.program_state.instructions, vec![0]);
-        assert_eq!(new_inner_pvm.pc, fixture.initial_pc);
+        assert_eq!(new_inner_pvm.pc, 0);
+        assert_eq!(new_inner_pvm.module_handle, MODULE_HANDLE);
+        Ok(())
+    }
+
+    #[test]
+    fn test_machine_starts_at_initial_pc() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        // `trap` follows `ecalli 0` at 2
+        let mut context = context_with_inner_pvms(&ECALLI_THEN_TRAP, 0)?;
+
+        let res = machine(&mut context, MODULE_HANDLE as RegValue, 2)?;
+        assert_eq!(res, continue_result(0, MACHINE_GAS));
+        assert_eq!(context.get_refine_x().unwrap().pvm_instances[&0].pc, 2);
         Ok(())
     }
 
     #[test]
     fn test_machine_reuses_smallest_free_id() -> Result<(), Box<dyn Error>> {
         setup_tracing();
-        let fixture = MachineTestFixture::default();
-        let machine_vm = fixture
-            .prepare_vm_builder()?
-            .with_mem_readable_range(fixture.mem_readable_range.clone())?
-            .build();
         // Inner VMs of ids 0, 1, 2 and 3
-        let mut context = fixture.prepare_invocation_context(4)?;
+        let mut context = context_with_inner_pvms(&SINGLE_TRAP, 4)?;
 
         // Free ids 2 and 0, in that order
         for expunged_inner_pvm_id in [2, 0] {
-            let expunge_vm = VMStateBuilder::builder()
-                .with_gas_counter(100_000)
-                .with_reg(7, expunged_inner_pvm_id as RegValue)
-                .build();
-            RefineHostFunction::<MockStateManager>::host_expunge(&expunge_vm, &mut context)?;
+            expunge_inner_pvm(&mut context, expunged_inner_pvm_id)?;
         }
 
         // Each `machine` takes the smallest free id, which is 4 once ids 0 to 3 are held
         for new_inner_pvm_id in [0, 2, 4] {
-            let res =
-                RefineHostFunction::<MockStateManager>::host_machine(&machine_vm, &mut context)?;
-            assert_eq!(res, fixture.host_call_result_successful(new_inner_pvm_id));
+            let res = machine(&mut context, MODULE_HANDLE as RegValue, 0)?;
+            assert_eq!(res, continue_result(new_inner_pvm_id, MACHINE_GAS));
         }
         Ok(())
     }
@@ -170,16 +655,11 @@ mod machine_tests {
     #[test]
     fn test_machine_full_at_inner_pvm_limit() -> Result<(), Box<dyn Error>> {
         setup_tracing();
-        let fixture = MachineTestFixture::default();
-        let vm = fixture
-            .prepare_vm_builder()?
-            .with_mem_readable_range(fixture.mem_readable_range.clone())?
-            .build();
-        let mut context = fixture.prepare_invocation_context(MAX_INNER_PVM_INSTANCES)?;
+        let mut context = context_with_inner_pvms(&SINGLE_TRAP, MAX_INNER_PVM_INSTANCES)?;
 
         // Check host-call result
-        let res = RefineHostFunction::<MockStateManager>::host_machine(&vm, &mut context)?;
-        assert_eq!(res, fixture.host_call_result_full());
+        let res = machine(&mut context, MODULE_HANDLE as RegValue, 0)?;
+        assert_eq!(res, error_result(HostCallReturnCode::FULL));
 
         // Check inner VMs after host-call
         let x = context.get_refine_x().unwrap();
@@ -188,52 +668,70 @@ mod machine_tests {
     }
 
     #[test]
-    fn test_machine_full_precedes_mem_not_readable_panic() -> Result<(), Box<dyn Error>> {
+    fn test_machine_full_precedes_who() -> Result<(), Box<dyn Error>> {
         setup_tracing();
-        let fixture = MachineTestFixture::default();
-        let vm = fixture.prepare_vm_builder()?.build();
-        let mut context = fixture.prepare_invocation_context(MAX_INNER_PVM_INSTANCES)?;
+        let mut context = context_with_inner_pvms(&SINGLE_TRAP, MAX_INNER_PVM_INSTANCES)?;
 
-        // Check host-call result
-        let res = RefineHostFunction::<MockStateManager>::host_machine(&vm, &mut context)?;
-        assert_eq!(res, fixture.host_call_result_full());
+        let res = machine(&mut context, MODULE_HANDLE as RegValue + 1, 0)?;
+        assert_eq!(res, error_result(HostCallReturnCode::FULL));
+        Ok(())
+    }
 
-        // Check inner VMs after host-call
-        let x = context.get_refine_x().unwrap();
-        assert_eq!(x.pvm_instances.len(), MAX_INNER_PVM_INSTANCES);
+    #[test]
+    fn test_machine_full_precedes_huh() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        let mut context = context_with_inner_pvms(&SINGLE_TRAP, MAX_INNER_PVM_INSTANCES)?;
+
+        let res = machine(&mut context, MODULE_HANDLE as RegValue, 1)?;
+        assert_eq!(res, error_result(HostCallReturnCode::FULL));
+        Ok(())
+    }
+
+    #[test]
+    fn test_machine_who_on_unknown_module_handle() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        let mut context = context_with_inner_pvms(&SINGLE_TRAP, 0)?;
+
+        // The second handle keeps `MODULE_HANDLE` in its low 32 bits
+        for module_handle in [
+            MODULE_HANDLE as RegValue + 1,
+            (1 << 32) + MODULE_HANDLE as RegValue,
+        ] {
+            let res = machine(&mut context, module_handle, 0)?;
+            assert_eq!(res, error_result(HostCallReturnCode::WHO));
+        }
+        assert!(context.get_refine_x().unwrap().pvm_instances.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn test_machine_oog_one_gas_short() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        let mut context = context_with_inner_pvms(&SINGLE_TRAP, 0)?;
+        let module_handle = MODULE_HANDLE as RegValue;
+
+        // One gas short consumes the remaining gas and creates no inner VM
+        let gas_counter = MACHINE_GAS as SignedGas - 1;
+        let res = machine_from_host_gas(&mut context, module_handle, 0, gas_counter)?;
+        assert_eq!(res, HostCallResult::out_of_gas_with_gas(MACHINE_GAS - 1));
+        assert!(context.get_refine_x().unwrap().pvm_instances.is_empty());
+
+        let gas_counter = MACHINE_GAS as SignedGas;
+        let res = machine_from_host_gas(&mut context, module_handle, 0, gas_counter)?;
+        assert_eq!(res, continue_result(0, MACHINE_GAS));
         Ok(())
     }
 
     #[test]
     fn test_machine_huh_on_initial_pc_without_instruction() -> Result<(), Box<dyn Error>> {
         setup_tracing();
-        // The single `trap` is at 0, so 1 is past the instruction data
-        let fixture = MachineTestFixture::new(vec![0, 0, 1, 0, 1], 1);
-        let vm = fixture
-            .prepare_vm_builder()?
-            .with_mem_readable_range(fixture.mem_readable_range.clone())?
-            .build();
-        let mut context = fixture.prepare_invocation_context(0)?;
+        // The single `trap` is at 0, so 1 and `2^32` are past the instruction data
+        let mut context = context_with_inner_pvms(&SINGLE_TRAP, 0)?;
 
-        let res = RefineHostFunction::<MockStateManager>::host_machine(&vm, &mut context)?;
-        assert_eq!(res, fixture.host_call_result_huh());
-        assert!(context.get_refine_x().unwrap().pvm_instances.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn test_machine_huh_on_invalid_instruction_sequence() -> Result<(), Box<dyn Error>> {
-        setup_tracing();
-        // A single `unlikely`, which does not end a basic block
-        let fixture = MachineTestFixture::new(vec![0, 0, 1, 2, 1], 0);
-        let vm = fixture
-            .prepare_vm_builder()?
-            .with_mem_readable_range(fixture.mem_readable_range.clone())?
-            .build();
-        let mut context = fixture.prepare_invocation_context(0)?;
-
-        let res = RefineHostFunction::<MockStateManager>::host_machine(&vm, &mut context)?;
-        assert_eq!(res, fixture.host_call_result_huh());
+        for initial_pc in [1, 1 << 32] {
+            let res = machine(&mut context, MODULE_HANDLE as RegValue, initial_pc)?;
+            assert_eq!(res, error_result(HostCallReturnCode::HUH));
+        }
         assert!(context.get_refine_x().unwrap().pvm_instances.is_empty());
         Ok(())
     }
@@ -242,30 +740,79 @@ mod machine_tests {
     fn test_machine_huh_on_initial_pc_at_argument_octet() -> Result<(), Box<dyn Error>> {
         setup_tracing();
         // `trap` with an argument octet, so index 1 is inside `c` but not an opcode
-        let fixture = MachineTestFixture::new(vec![0, 0, 2, 0, 0, 1], 1);
-        let vm = fixture
-            .prepare_vm_builder()?
-            .with_mem_readable_range(fixture.mem_readable_range.clone())?
-            .build();
-        let mut context = fixture.prepare_invocation_context(0)?;
+        let mut context = context_with_inner_pvms(&[0, 0, 2, 0, 0, 1], 0)?;
 
-        let res = RefineHostFunction::<MockStateManager>::host_machine(&vm, &mut context)?;
-        assert_eq!(res, fixture.host_call_result_huh());
+        let res = machine(&mut context, MODULE_HANDLE as RegValue, 1)?;
+        assert_eq!(res, error_result(HostCallReturnCode::HUH));
+        Ok(())
+    }
+}
+
+mod expunge_tests {
+    use super::*;
+
+    /// Builds a refine context with module 0 and an inner VM of it at pc 2, whose id is 0.
+    fn context_with_module_and_inner_pvm(
+    ) -> Result<InvocationContext<MockStateManager>, Box<dyn Error>> {
+        let mut context = InvocationContextBuilder::refine_context_builder()
+            .with_program_modules(program_modules(&ECALLI_THEN_TRAP, 1)?)
+            .build();
+        machine(&mut context, 0, 2)?;
+        Ok(context)
+    }
+
+    #[test]
+    fn test_expunge_inner_vm_returns_pc_and_keeps_module() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        let mut context = context_with_module_and_inner_pvm()?;
+
+        let res = expunge_inner_pvm(&mut context, 0)?;
+        assert_eq!(res, continue_result(2, EXPUNGE_GAS));
+        let x = context.get_refine_x().unwrap();
+        assert!(x.pvm_instances.is_empty());
+        assert!(x.program_modules.contains_key(&0));
         Ok(())
     }
 
     #[test]
-    fn test_machine_full_precedes_huh() -> Result<(), Box<dyn Error>> {
+    fn test_expunge_module_returns_ok_and_keeps_inner_vm() -> Result<(), Box<dyn Error>> {
         setup_tracing();
-        let fixture = MachineTestFixture::new(vec![0, 0, 1, 0, 1], 1);
-        let vm = fixture
-            .prepare_vm_builder()?
-            .with_mem_readable_range(fixture.mem_readable_range.clone())?
-            .build();
-        let mut context = fixture.prepare_invocation_context(MAX_INNER_PVM_INSTANCES)?;
+        let mut context = context_with_module_and_inner_pvm()?;
 
-        let res = RefineHostFunction::<MockStateManager>::host_machine(&vm, &mut context)?;
-        assert_eq!(res, fixture.host_call_result_full());
+        let res = expunge_module(&mut context, 0)?;
+        assert_eq!(
+            res,
+            continue_result(HostCallReturnCode::OK as RegValue, EXPUNGE_GAS)
+        );
+        let x = context.get_refine_x().unwrap();
+        assert!(x.program_modules.is_empty());
+        assert!(x.pvm_instances.contains_key(&0));
+        Ok(())
+    }
+
+    #[test]
+    fn test_expunge_errors() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        let mut context = context_with_module_and_inner_pvm()?;
+
+        for (description, mode, id, expected_code) in [
+            ("unknown inner VM", 0, 1, HostCallReturnCode::WHO),
+            ("unknown module", 1, 1, HostCallReturnCode::WHO),
+            ("unknown mode and id", 2, 1, HostCallReturnCode::HUH),
+            (
+                "unknown mode of `2^32`, whose low 32 bits are the mode 0",
+                1 << 32,
+                0,
+                HostCallReturnCode::HUH,
+            ),
+        ] {
+            let res = expunge(&mut context, mode, id)?;
+            assert_eq!(
+                res,
+                continue_result(expected_code as RegValue, EXPUNGE_GAS),
+                "{description}"
+            );
+        }
         Ok(())
     }
 }
@@ -278,20 +825,12 @@ mod invoke_tests {
     /// Offset of the 112-octet `invoke` argument, holding the encoded gas limit and registers
     const INVOKE_ARGUMENT_OFFSET: MemAddress = (INIT_ZONE_SIZE + PAGE_SIZE) as MemAddress;
 
-    /// A program whose only basic block is `ecalli 0` followed by `trap`.
-    /// `|j| = 0`, `z = 0`, `|c| = 3`, `c = [ecalli, 0, trap]`, `k = 0b101`
-    const ECALLI_THEN_TRAP: [u8; 7] = [0, 0, 3, 10, 0, 0, 0b101];
-
     /// Page that `LOAD_THEN_TRAP` reads, unmapped in a new inner VM
     const LOADED_PAGE_ADDRESS: MemAddress = 0x20000;
 
     /// A program whose only basic block is `load_u8 r0, 0x20000` followed by `trap`.
     /// `|c| = 7`, `c = [load_u8, r0, E_4(0x20000), trap]`, `k = 0b1000001`
     const LOAD_THEN_TRAP: [u8; 11] = [0, 0, 7, 52, 0, 0, 0, 2, 0, 0, 0b1000001];
-
-    fn inner_pvm(program_code: &[u8]) -> Result<InnerPVM, Box<dyn Error>> {
-        Ok(InnerPVM::load(program_code, 0)?)
-    }
 
     /// Returns the gas cost of the block that starts at 0.
     fn first_block_gas_cost(program_code: &[u8]) -> Result<UnsignedGas, Box<dyn Error>> {

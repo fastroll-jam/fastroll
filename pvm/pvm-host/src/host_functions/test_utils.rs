@@ -7,7 +7,7 @@ use crate::{
         AccumulateHostContext, AccumulateHostContextPair, InvocationContext,
         IsAuthorizedHostContext, RefineHostContext,
     },
-    inner_vm::InnerPVM,
+    inner_vm::{InnerPVM, ProgramModule},
 };
 use async_trait::async_trait;
 use fr_common::{
@@ -53,6 +53,8 @@ impl MockAccountState {
 #[derive(Default)]
 pub(crate) struct MockStateManager {
     accounts: HashMap<ServiceId, MockAccountState>,
+    /// Historical preimages, each available only at one reference timeslot
+    historical_preimages: HashMap<(ServiceId, TimeslotIndex, PreimagesKey), Vec<u8>>,
     privileges: PrivilegedServices,
     auth_queue: AuthQueue,
 }
@@ -116,11 +118,14 @@ impl HostStateProvider for MockStateManager {
 
     async fn lookup_historical_preimage(
         &self,
-        _service_id: ServiceId,
-        _reference_timeslot: &Timeslot,
-        _preimage_hash: &PreimagesKey,
+        service_id: ServiceId,
+        reference_timeslot: &Timeslot,
+        preimage_hash: &PreimagesKey,
     ) -> Result<Option<Vec<u8>>, StateManagerError> {
-        unimplemented!()
+        Ok(self
+            .historical_preimages
+            .get(&(service_id, reference_timeslot.0, preimage_hash.clone()))
+            .cloned())
     }
 }
 
@@ -211,6 +216,20 @@ impl MockStateManager {
         self.accounts
             .get_mut(&service_id)
             .and_then(|account| account.preimages.insert(key, entry));
+        self
+    }
+
+    pub(crate) fn with_historical_preimage(
+        mut self,
+        service_id: ServiceId,
+        reference_timeslot_index: TimeslotIndex,
+        preimage_hash: PreimagesKey,
+        preimage: Vec<u8>,
+    ) -> Self {
+        self.historical_preimages.insert(
+            (service_id, reference_timeslot_index, preimage_hash),
+            preimage,
+        );
         self
     }
 
@@ -446,6 +465,25 @@ impl InvocationContextBuilder {
             for inner_pvm in inner_pvms {
                 context.add_pvm_instance(inner_pvm);
             }
+        }
+        self
+    }
+
+    pub(crate) fn with_program_modules(mut self, modules: Vec<ProgramModule>) -> Self {
+        if let Self::X_R(ref mut context) = self {
+            for module in modules {
+                context.add_program_module(module);
+            }
+        }
+        self
+    }
+
+    pub(crate) fn with_lookup_anchor_timeslot(
+        mut self,
+        lookup_anchor_timeslot: TimeslotIndex,
+    ) -> Self {
+        if let Self::X_R(ref mut context) = self {
+            context.invoke_args.package.context.lookup_anchor_timeslot = lookup_anchor_timeslot;
         }
         self
     }
