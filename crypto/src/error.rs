@@ -1,4 +1,4 @@
-use ark_vrf::reexports::ark_serialize::SerializationError;
+use ark_vrf::{reexports::ark_serialize::SerializationError, Error as ArkVrfError};
 use ed25519_consensus::Error as Ed25519Error;
 use fr_codec::JamCodecError;
 use fr_common::CommonTypeError;
@@ -32,6 +32,8 @@ pub enum CryptoError {
     CommonTypeError(#[from] CommonTypeError),
     #[error("JamCodecError: {0}")]
     JamCodecError(#[from] JamCodecError),
+    #[error("ArkVrfError: {0}")]
+    ArkVrfError(#[from] ArkVrfError),
     #[error("Ed25519Error: {0}")]
     Ed25519Error(#[from] Ed25519Error),
     #[error("SerializationError: {0}")]

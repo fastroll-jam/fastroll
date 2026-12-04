@@ -3,9 +3,8 @@ use crate::{
     impl_byte_encodable, impl_signature,
     traits::{Signature, VrfSignature},
     types::{BandersnatchPubKey, Ed25519PubKey},
-    vrf::vrf_core::{IetfVrfSignature, RingVrfSignature},
+    vrf::vrf_core::signature_output_hash,
 };
-use ark_vrf::reexports::ark_serialize::CanonicalDeserialize;
 use fr_codec::prelude::*;
 use fr_common::{BandersnatchOutputHash, ByteArray, ByteEncodable, CommonTypeError};
 use serde::{Deserialize, Serialize};
@@ -21,8 +20,7 @@ impl VrfSignature for BandersnatchSig {
 
     /// `Y` hash output function for a VRF signature.
     fn output_hash(&self) -> Result<Self::VrfOutput, CryptoError> {
-        let sig = IetfVrfSignature::deserialize_compressed_unchecked(self.as_slice())?;
-        Ok(BandersnatchOutputHash::new(sig.output_hash()))
+        signature_output_hash(self.as_slice()).map(BandersnatchOutputHash::new)
     }
 }
 
@@ -54,8 +52,7 @@ impl VrfSignature for BandersnatchRingVrfSig {
 
     /// `Y` hash output function for an anonymous RingVRF signature.
     fn output_hash(&self) -> Result<Self::VrfOutput, CryptoError> {
-        let sig = RingVrfSignature::deserialize_compressed_unchecked(self.as_slice())?;
-        Ok(BandersnatchOutputHash::new(sig.output_hash()))
+        signature_output_hash(self.as_slice()).map(BandersnatchOutputHash::new)
     }
 }
 

@@ -6,7 +6,7 @@ pub trait PublicKey: ByteEncodable {}
 pub trait SecretKey: ByteEncodable {
     type PublicKey: PublicKey;
     fn generate() -> Self;
-    fn from_seed(seed: &[u8]) -> Result<Self, CryptoError>;
+    fn from_seed(seed: &[u8; 32]) -> Result<Self, CryptoError>;
     fn public_key(&self) -> Result<Self::PublicKey, CryptoError>;
 }
 

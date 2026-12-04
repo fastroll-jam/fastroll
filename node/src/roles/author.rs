@@ -1,6 +1,6 @@
 //! Block author role
 use crate::{
-    keystore::load_author_secret_key,
+    keystore::{load_author_secret_key, load_dev_accounts},
     roles::executor::{
         BlockExecutionError, BlockExecutionHeaderMarkers, BlockExecutionOutput, BlockExecutor,
     },
@@ -21,9 +21,7 @@ use fr_common::{
     ValidatorIndex, XtHash, X_E, X_F, X_T,
 };
 use fr_crypto::{
-    error::CryptoError,
-    traits::VrfSignature,
-    types::{BandersnatchPubKey, BandersnatchSecretKey},
+    error::CryptoError, traits::VrfSignature, types::BandersnatchSecretKey,
     vrf::bandersnatch_vrf::VrfProver,
 };
 use fr_network::manager::LocalNodeInfo;
@@ -95,12 +93,8 @@ impl BlockAuthor {
 
     /// Note: test-only
     pub fn new_for_fallback_test() -> Result<Self, BlockAuthorError> {
-        // Hard-coded author info for tests
-        let author_pub_key = BandersnatchPubKey::from_hex(
-            "0xf16e5352840afb47e206b5c89f560f2611835855cf2e6ebad1acc9520a72591d",
-        )
-        .expect("Invalid hexstring");
-        let author_sk = load_author_secret_key(&author_pub_key).expect("Dev account should exist");
+        // Hard-coded author info for tests, the dev account of validator 5 (0-based)
+        let author_sk = load_dev_accounts().fergie.bandersnatch_secret_key();
         let author_index = 5;
 
         Ok(Self {
