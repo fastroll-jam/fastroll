@@ -1581,7 +1581,6 @@ impl From<PreimagesXt> for AsnPreimagesXt {
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct AsnAvailAssurance {
-    pub anchor: AsnOpaqueHash,
     pub bitfield: ByteSequence, // SIZE(AVAIL_BITFIELD_BYTES)
     pub validator_index: u16,
     pub signature: AsnEd25519Signature,
@@ -1590,7 +1589,6 @@ pub struct AsnAvailAssurance {
 impl From<AsnAvailAssurance> for AssurancesXtEntry {
     fn from(value: AsnAvailAssurance) -> Self {
         Self {
-            anchor_parent_hash: value.anchor,
             assuring_cores_bitvec: BitVec::decode_fixed(
                 &mut value.bitfield.0.as_slice(),
                 ASN_CORE_COUNT,
@@ -1608,7 +1606,6 @@ impl From<AssurancesXtEntry> for AsnAvailAssurance {
         let bitfield = ByteSequence(value.assuring_cores_bitvec.encode_fixed(bv_len).unwrap());
 
         Self {
-            anchor: value.anchor_parent_hash,
             bitfield,
             validator_index: value.validator_index,
             signature: value.signature,

@@ -19,8 +19,6 @@ pub enum XtError {
     DuplicateAssurer,
     #[error("Assurance entries must be sorted by validator index")]
     AssurancesNotSorted,
-    #[error("Invalid parent hash for assurance entry submitted: Extrinsic: {0}, Header: {1}. Assurer: {2}")]
-    InvalidAssuranceParentHash(String, String, ValidatorIndex),
     #[error("Invalid assurance signature. Assurer: {0}")]
     InvalidAssuranceSignature(ValidatorIndex),
     #[error("No pending report found for core {0}. Assurer: {1}")]

@@ -7,7 +7,6 @@ use serde::{Deserialize, Serialize};
 #[allow(non_camel_case_types)]
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum AssurancesErrorCode {
-    bad_attestation_parent,
     bad_validator_index,
     core_not_engaged,
     bad_signature,
