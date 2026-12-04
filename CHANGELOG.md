@@ -38,6 +38,7 @@ Notable changes to FastRoll, per release. The format is based on [Keep a Changel
 ### Fixed
 
 - Count only blob results toward the work-report output size, and export zero segments of the declared count for a work item with an error result, so the availability spec covers the `Σ m_e` export segments that the guarantees validation requires
+- Sum the extrinsic octets of a service in 64 bits, since reports of a full spec block can hold more than `2^32` octets for one service
 
 ## [0.2.0] - 2026-11-29
 

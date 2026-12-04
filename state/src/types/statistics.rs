@@ -271,7 +271,8 @@ pub struct ServiceStatsEntry {
     /// `x`: The number of extrinsics items used by the service.
     pub extrinsics_count: u32,
     /// `z`: The total size of extrinsics used by the service, in octets.
-    pub extrinsics_octets: u32,
+    /// Up to `C` reports of `W_I` octets each may count toward one service, which exceeds `2^32` in the full spec.
+    pub extrinsics_octets: u64,
     /// `e`: The number of exported segments by the service.
     pub exports_count: u32,
     /// `a.0`: The number of accumulated work-digests in the block by the service.
@@ -314,7 +315,7 @@ impl ServiceStatsEntry {
         self.refine_gas_used += refine_stats.refine_gas_used;
         self.imports_count += refine_stats.imports_count as u32;
         self.extrinsics_count += refine_stats.extrinsics_count as u32;
-        self.extrinsics_octets += refine_stats.extrinsics_octets;
+        self.extrinsics_octets += refine_stats.extrinsics_octets as u64;
         self.exports_count += refine_stats.exports_count as u32;
     }
 
@@ -436,6 +437,7 @@ mod validator_stats_tests {
 #[cfg(test)]
 mod service_stats_tests {
     use super::*;
+    use fr_common::{chain_spec::ChainSpec, constants::MAX_PACKAGE_INPUT_SIZE};
     use std::error::Error;
 
     #[test]
@@ -454,5 +456,21 @@ mod service_stats_tests {
         assert_eq!(encoded[8..], [1, 2, 3]);
         assert_eq!(ServiceStatsEntry::decode(&mut encoded.as_slice())?, entry);
         Ok(())
+    }
+
+    /// Checks that the sum of one `W_I` report per core of the full spec, all for one service, exceeds `2^32` without wrapping.
+    #[test]
+    fn test_sums_extrinsics_octets_of_full_spec_core_count_above_u32_range() {
+        let refine_stats = RefineStats {
+            extrinsics_octets: MAX_PACKAGE_INPUT_SIZE as u32,
+            ..Default::default()
+        };
+
+        let mut entry = ServiceStatsEntry::default();
+        for _ in 0..ChainSpec::FULL.core_count {
+            entry.accumulate_refine_stats(&refine_stats);
+        }
+
+        assert_eq!(entry.extrinsics_octets, 4_702_853_760);
     }
 }

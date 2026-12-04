@@ -1071,7 +1071,7 @@ pub struct AsnServiceActivityRecord {
     pub refinement_gas_used: u64,
     pub imports: u32,
     pub extrinsic_count: u32,
-    pub extrinsic_size: u32,
+    pub extrinsic_size: u64,
     pub exports: u32,
     pub accumulate_count: u32,
     pub accumulate_transfer_count: u32,
