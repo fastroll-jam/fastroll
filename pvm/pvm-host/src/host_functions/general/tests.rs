@@ -442,6 +442,7 @@ mod fetch_tests {
         ) -> Result<InvocationContext<MockStateManager>, Box<dyn Error>> {
             Ok(InvocationContext::X_R(RefineHostContext {
                 pvm_instances: HashMap::new(),
+                program_modules: HashMap::new(),
                 export_segments: Vec::new(),
                 refine_entropy: self.entropy.clone(),
                 invoke_args: RefineInvokeArgs {

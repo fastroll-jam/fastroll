@@ -54,7 +54,7 @@ impl ProgramLoader {
     }
 
     /// Decodes code element of the formatted program code into instruction data (c), opcode bitmask (k) and dynamic jump table (j).
-    /// Used by `Ψ` and the `machine` host call.
+    /// Used by `Ψ` and the `compile` host call.
     ///
     /// Fails when `|j|` exceeds `Z_J`, `z` exceeds `MAX_JUMP_TABLE_ENTRY_SIZE`, `|c|` exceeds `Z_C`, or the rest of the blob is not exactly `j`, `c` and `k` with zero padding bits.
     /// All sizes are checked before any data is read, so a truncated blob cannot reserve the sizes its header claims.

@@ -7,23 +7,25 @@ use crate::{
     host_functions::{
         host_function_gas_costs::*, HostCallResult, HostCallReturnCode, InnerPVMResultConstant::*,
     },
-    inner_vm::InnerPVM,
+    inner_vm::{InnerPVM, ProgramModule},
     macros::*,
     utils::zero_pad_single_block,
 };
 use fr_codec::prelude::*;
-use fr_common::{Hash32, ServiceId, UnsignedGas, HASH_SIZE, MAX_EXPORTS_PER_PACKAGE, SEGMENT_SIZE};
+use fr_common::{
+    Hash32, ServiceId, TimeslotIndex, UnsignedGas, MAX_EXPORTS_PER_PACKAGE, SEGMENT_SIZE,
+};
 use fr_pvm_core::{
     interpreter::Interpreter,
     state::{
         memory::AccessType,
         state_change::HostCallVMStateChange,
-        vm_state::{Registers, VMState},
+        vm_state::{RegIndex, Registers, VMState},
     },
 };
 use fr_pvm_types::{
     common::{ExportDataSegment, MemAddress, RegValue},
-    constants::{MAX_INNER_PVM_INSTANCES, PAGE_SIZE},
+    constants::{MAX_INNER_PVM_INSTANCES, MAX_MODULE_HANDLES_IN_USE, PAGE_SIZE},
     exit_reason::ExitReason,
 };
 use fr_state::{provider::HostStateProvider, types::Timeslot};
@@ -54,43 +56,21 @@ impl<S: HostStateProvider> RefineHostFunction<S> {
 
         // --- Read from Memory (Err: Panic)
 
-        let Ok(hash_offset) = vm.read_reg_as_mem_address(8) else {
+        let Some(lookup_hash) = read_hash(vm, 8) else {
             host_call_panic!(gas)
         };
-
-        if !vm.memory.is_address_range_readable(hash_offset, HASH_SIZE) {
-            host_call_panic!(gas)
-        }
-        let Ok(lookup_hash_octets) = vm.memory.read_bytes(hash_offset, HASH_SIZE) else {
-            host_call_panic!(gas)
-        };
-        let lookup_hash = Hash32::decode(&mut lookup_hash_octets.as_slice())?;
 
         // --- Historical Lookup (Err: NONE)
 
-        let service_id_reg = vm.read_reg(7);
-        let service_id = if service_id_reg == u64::MAX
-            && state_provider.account_exists(refine_service_id).await?
-        {
-            refine_service_id
-        } else {
-            let Ok(service_id_reg) = vm.read_reg_as_service_id(7) else {
-                continue_none!(gas)
-            };
-            if state_provider.account_exists(service_id_reg).await? {
-                service_id_reg
-            } else {
-                continue_none!(gas)
-            }
-        };
-
-        let Some(preimage) = state_provider
-            .lookup_historical_preimage(
-                service_id,
-                &Timeslot::new(x.invoke_args.package.context.lookup_anchor_timeslot),
-                &lookup_hash,
-            )
-            .await?
+        let Some(preimage) = Self::lookup_historical_preimage(
+            refine_service_id,
+            vm,
+            7,
+            &lookup_hash,
+            x.invoke_args.package.context.lookup_anchor_timeslot,
+            state_provider,
+        )
+        .await?
         else {
             continue_none!(gas)
         };
@@ -174,7 +154,85 @@ impl<S: HostStateProvider> RefineHostFunction<S> {
         continue_with_vm_change!(gas: gas,r7: next_export_segments_offset)
     }
 
-    /// Initializes an inner VM with the specified program and the initial program counter.
+    /// Compiles a program into a module, which `machine` instantiates as inner VMs.
+    ///
+    /// The mode `m` in `r7` reads the program from memory (0) or from a historical preimage (1).
+    /// The refine context uses at most `MAX_MODULE_HANDLES_IN_USE` module handles.
+    /// The new module takes the smallest handle that is not in use.
+    /// The handle of an expunged module stays in use until the inner VMs instantiated from it are expunged too.
+    pub async fn host_compile(
+        refine_service_id: ServiceId,
+        vm: &VMState,
+        context: &mut InvocationContext<S>,
+        state_provider: Arc<S>,
+    ) -> Result<HostCallResult, HostCallError> {
+        tracing::debug!("Hostcall invoked: COMPILE");
+        let mode = vm.read_reg(7);
+        let gas = compile_gas(mode, vm.read_reg(9));
+        check_out_of_gas!(vm.gas_counter, gas);
+        let x = get_mut_refine_x!(context);
+
+        // --- Check Module Handle Count (Err: FULL)
+
+        if x.module_handles_in_use().len() >= MAX_MODULE_HANDLES_IN_USE {
+            continue_full!(gas)
+        }
+
+        // --- Read Program from Memory (Err: Panic) or Historical Preimage (Err: Panic, NONE)
+
+        let program = match mode {
+            0 => {
+                let Some(program) = read_memory_range(vm, vm.read_reg(8), vm.read_reg(9)) else {
+                    host_call_panic!(gas)
+                };
+                program
+            }
+            1 => {
+                let Some(preimage_hash) = read_hash(vm, 8) else {
+                    host_call_panic!(gas)
+                };
+                let Some(preimage) = Self::lookup_historical_preimage(
+                    refine_service_id,
+                    vm,
+                    11,
+                    &preimage_hash,
+                    x.invoke_args.package.context.lookup_anchor_timeslot,
+                    state_provider,
+                )
+                .await?
+                else {
+                    continue_none!(gas)
+                };
+                let program_offset = vm
+                    .read_reg_as_usize(10)
+                    .unwrap_or(preimage.len())
+                    .min(preimage.len());
+                let max_program_size = preimage.len() - program_offset;
+                let program_size = vm
+                    .read_reg_as_usize(9)
+                    .unwrap_or(max_program_size)
+                    .min(max_program_size);
+                preimage[program_offset..program_offset + program_size].to_vec()
+            }
+            _ => continue_huh!(gas),
+        };
+
+        // --- Check Program Format (Err: HUH)
+
+        // `deblob(p, 0)` validates the program blob
+        let Ok(module) = ProgramModule::compile(&program) else {
+            continue_huh!(gas)
+        };
+
+        // --- OK
+
+        let module_handle = x.add_program_module(module); // k
+
+        tracing::debug!("COMPILE module_handle={module_handle}");
+        continue_with_vm_change!(gas: gas, r7: module_handle)
+    }
+
+    /// Initializes an inner VM with the program of a module and the initial program counter.
     ///
     /// Memory of the inner VM is initialized with zero value cells and `Inaccessible` pages.
     /// The refine context holds at most `MAX_INNER_PVM_INSTANCES` inner VMs.
@@ -184,10 +242,7 @@ impl<S: HostStateProvider> RefineHostFunction<S> {
         context: &mut InvocationContext<S>,
     ) -> Result<HostCallResult, HostCallError> {
         tracing::debug!("Hostcall invoked: MACHINE");
-        let gas = MACHINE_BASE_GAS.saturating_add(memory_sized_gas(
-            MACHINE_GAS_PER_1024_OCTETS,
-            vm.read_reg(8),
-        ));
+        let gas = MACHINE_GAS;
         check_out_of_gas!(vm.gas_counter, gas);
         let x = get_mut_refine_x!(context);
 
@@ -197,30 +252,20 @@ impl<S: HostStateProvider> RefineHostFunction<S> {
             continue_full!(gas)
         }
 
-        // --- Read from Memory (Err: Panic)
+        // --- Check Module Handle (Err: WHO)
 
-        let Ok(program_offset) = vm.read_reg_as_mem_address(7) else {
-            host_call_panic!(gas)
+        let Ok(module_handle) = vm.read_reg_as_usize(7) else {
+            continue_who!(gas)
         };
-        let Ok(program_size) = vm.read_reg_as_usize(8) else {
-            host_call_panic!(gas)
-        };
-
-        if !vm
-            .memory
-            .is_address_range_readable(program_offset, program_size)
-        {
-            host_call_panic!(gas)
-        }
-        let Ok(program) = vm.memory.read_bytes(program_offset, program_size) else {
-            host_call_panic!(gas)
+        let Some(module) = x.program_modules.get(&module_handle) else {
+            continue_who!(gas)
         };
 
-        // --- Check Program Format (Err: HUH)
+        // --- Check Initial PC (Err: HUH)
 
-        // `deblob(p, i)` validates the program blob and the initial pc `i`
-        let initial_pc = vm.read_reg(9);
-        let Ok(inner_vm) = InnerPVM::load(&program, initial_pc) else {
+        // `compile` validated the program blob, so only the initial pc `i` can fail `deblob(c[h], i)`
+        let initial_pc = vm.read_reg(8);
+        let Ok(inner_vm) = InnerPVM::instantiate(module, module_handle, initial_pc) else {
             continue_huh!(gas)
         };
 
@@ -228,7 +273,7 @@ impl<S: HostStateProvider> RefineHostFunction<S> {
 
         let inner_vm_id = x.add_pvm_instance(inner_vm); // n
 
-        tracing::debug!("MACHINE instance_id={inner_vm_id}");
+        tracing::debug!("MACHINE instance_id={inner_vm_id} module_handle={module_handle}");
         continue_with_vm_change!(gas: gas,r7: inner_vm_id)
     }
 
@@ -485,7 +530,7 @@ impl<S: HostStateProvider> RefineHostFunction<S> {
             is_basic_block_gas_charged: inner_vm_mut.is_basic_block_gas_charged,
         };
 
-        // Invoke the PVM on the program loaded by `machine`
+        // Invoke the PVM on the program of the module that `machine` instantiated
         let inner_vm_program_state = inner_vm_mut.program_state.clone();
         let inner_vm_exit_reason =
             Interpreter::invoke_general(&mut inner_vm_state_copy, &inner_vm_program_state)?
@@ -558,7 +603,10 @@ impl<S: HostStateProvider> RefineHostFunction<S> {
         }
     }
 
-    /// Removes an inner VM instance from the refine context and returns its final pc.
+    /// Removes an inner VM or a program module from the refine context.
+    ///
+    /// Mode 0 (`r7`) removes the inner VM of id `r8` and returns its pc. Mode 1 removes the module of handle `r8`.
+    /// The inner VMs instantiated from a removed module remain.
     pub fn host_expunge(
         vm: &VMState,
         context: &mut InvocationContext<S>,
@@ -568,21 +616,88 @@ impl<S: HostStateProvider> RefineHostFunction<S> {
         check_out_of_gas!(vm.gas_counter, gas);
         let x = get_mut_refine_x!(context);
 
-        // --- Check InnerVM Id (Err: WHO)
+        match vm.read_reg(7) {
+            0 => {
+                // --- Check InnerVM Id (Err: WHO)
 
-        let Ok(inner_vm_id) = vm.read_reg_as_usize(7) else {
-            continue_who!(gas)
-        };
-        let Some(inner_vm) = x.pvm_instances.get(&inner_vm_id) else {
-            continue_who!(gas)
-        };
+                let Ok(inner_vm_id) = vm.read_reg_as_usize(8) else {
+                    continue_who!(gas)
+                };
+                let Some(inner_vm) = x.remove_pvm_instance(inner_vm_id) else {
+                    continue_who!(gas)
+                };
 
-        // --- OK
+                // --- OK
 
-        let final_pc = inner_vm.pc;
-        x.remove_pvm_instance(inner_vm_id);
+                tracing::debug!("EXPUNGE instance_id={inner_vm_id}");
+                continue_with_vm_change!(gas: gas, r7: inner_vm.pc)
+            }
+            1 => {
+                // --- Check Module Handle (Err: WHO)
 
-        tracing::debug!("EXPUNGE instance_id={inner_vm_id}");
-        continue_with_vm_change!(gas: gas,r7: final_pc)
+                let Ok(module_handle) = vm.read_reg_as_usize(8) else {
+                    continue_who!(gas)
+                };
+                if x.remove_program_module(module_handle).is_none() {
+                    continue_who!(gas)
+                }
+
+                // --- OK
+
+                tracing::debug!("EXPUNGE module_handle={module_handle}");
+                continue_ok!(gas)
+            }
+            _ => continue_huh!(gas),
+        }
     }
+
+    /// Looks up a historical preimage (`Λ`) as of the lookup anchor, in the account that register `service_id_reg_index` names.
+    /// `2^64 - 1` names the refining service itself.
+    ///
+    /// Returns `None` when the account does not exist or the preimage was not available.
+    async fn lookup_historical_preimage(
+        refine_service_id: ServiceId,
+        vm: &VMState,
+        service_id_reg_index: RegIndex,
+        preimage_hash: &Hash32,
+        lookup_anchor_timeslot: TimeslotIndex,
+        state_provider: Arc<S>,
+    ) -> Result<Option<Vec<u8>>, HostCallError> {
+        let service_id = if vm.read_reg(service_id_reg_index) == RegValue::MAX {
+            refine_service_id
+        } else {
+            let Ok(service_id) = vm.read_reg_as_service_id(service_id_reg_index) else {
+                return Ok(None);
+            };
+            service_id
+        };
+        if !state_provider.account_exists(service_id).await? {
+            return Ok(None);
+        }
+        Ok(state_provider
+            .lookup_historical_preimage(
+                service_id,
+                &Timeslot::new(lookup_anchor_timeslot),
+                preimage_hash,
+            )
+            .await?)
+    }
+}
+
+/// Reads the hash at the memory offset in register `offset_reg_index`, or returns `None` when it is not readable.
+fn read_hash(vm: &VMState, offset_reg_index: RegIndex) -> Option<Hash32> {
+    let offset = vm.read_reg_as_mem_address(offset_reg_index).ok()?;
+    vm.memory.read_bytes_fixed(offset).ok().map(Hash32::new)
+}
+
+/// Reads `size` octets of memory from `offset`, or returns `None` when the range is not readable.
+///
+/// An empty range is readable at any offset.
+fn read_memory_range(vm: &VMState, offset: RegValue, size: RegValue) -> Option<Vec<u8>> {
+    if size == 0 {
+        return Some(Vec::new());
+    }
+    let offset = MemAddress::try_from(offset).ok()?;
+    let size = usize::try_from(size).ok()?;
+    vm.memory.read_bytes(offset, size).ok()
 }

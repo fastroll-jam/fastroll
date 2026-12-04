@@ -3,7 +3,7 @@ use crate::{
         AccountSandbox, AccountsSandboxMap, AccumulatePartialState, SandboxEntryVersioned,
     },
     error::{HostCallError, PartialStateError},
-    inner_vm::InnerPVM,
+    inner_vm::{InnerPVM, ProgramModule},
 };
 use fr_codec::prelude::*;
 use fr_common::{
@@ -508,6 +508,8 @@ impl<S: HostStateProvider> AccumulateHostContext<S> {
 pub struct RefineHostContext {
     /// **`m`**: Inner PVM instances
     pub(crate) pvm_instances: HashMap<usize, InnerPVM>,
+    /// **`c`**: Compiled program modules by handle
+    pub(crate) program_modules: HashMap<usize, ProgramModule>,
     /// **`e`**: Export data segments
     pub export_segments: Vec<ExportDataSegment>,
     /// Entropy value that can be used in off-chain refine stage
@@ -537,16 +539,45 @@ impl RefineHostContext {
 
     /// Adds an inner VM under the smallest id that no inner VM holds (`n` of `machine`) and returns the id.
     pub(crate) fn add_pvm_instance(&mut self, pvm: InnerPVM) -> usize {
-        let inner_pvm_count = self.pvm_instances.len();
-        // When every id below the count is taken, those are all the ids and the count itself is free
-        let id = (0..inner_pvm_count)
-            .find(|candidate_id| !self.pvm_instances.contains_key(candidate_id))
-            .unwrap_or(inner_pvm_count);
+        let id = smallest_unused_id(self.pvm_instances.len(), |id| {
+            self.pvm_instances.contains_key(&id)
+        });
         self.pvm_instances.insert(id, pvm);
         id
     }
 
-    pub(crate) fn remove_pvm_instance(&mut self, id: usize) {
-        self.pvm_instances.remove(&id);
+    pub(crate) fn remove_pvm_instance(&mut self, id: usize) -> Option<InnerPVM> {
+        self.pvm_instances.remove(&id)
     }
+
+    /// Adds a program module under the smallest handle that is not in use (`k` of `compile`) and returns the handle.
+    pub(crate) fn add_program_module(&mut self, module: ProgramModule) -> usize {
+        let handles_in_use = self.module_handles_in_use();
+        let handle = smallest_unused_id(handles_in_use.len(), |handle| {
+            handles_in_use.contains(&handle)
+        });
+        self.program_modules.insert(handle, module);
+        handle
+    }
+
+    pub(crate) fn remove_program_module(&mut self, handle: usize) -> Option<ProgramModule> {
+        self.program_modules.remove(&handle)
+    }
+
+    /// Collects the module handles in use (**`H`** of `compile`), which are those of the program modules and those that inner VMs hold.
+    pub(crate) fn module_handles_in_use(&self) -> HashSet<usize> {
+        self.program_modules
+            .keys()
+            .copied()
+            .chain(self.pvm_instances.values().map(|pvm| pvm.module_handle))
+            .collect()
+    }
+}
+
+/// Finds the smallest id that is not used, where `used_id_count` ids are used in total.
+fn smallest_unused_id(used_id_count: usize, is_used: impl Fn(usize) -> bool) -> usize {
+    // When every id below the count is used, those are all the used ids and the count itself is unused
+    (0..used_id_count)
+        .find(|&id| !is_used(id))
+        .unwrap_or(used_id_count)
 }
