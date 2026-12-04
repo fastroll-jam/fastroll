@@ -2,8 +2,7 @@ use crate::types::extrinsics::{XtEntry, XtType};
 use bitvec::prelude::*;
 use fr_codec::prelude::*;
 use fr_common::{
-    validators_super_majority, BlockHeaderHash, CoreIndex, ValidatorIndex, CORE_COUNT,
-    MAX_VALIDATOR_COUNT,
+    validators_super_majority, CoreIndex, ValidatorIndex, CORE_COUNT, MAX_VALIDATOR_COUNT,
 };
 use fr_crypto::types::*;
 use fr_limited_vec::LimitedVec;
@@ -54,13 +53,11 @@ impl AssurancesXt {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssurancesXtEntry {
-    /// `a`: The parent block hash.
-    pub anchor_parent_hash: BlockHeaderHash,
     /// `f`: A bit sequence of length `CORE_COUNT` representing indices of cores this entry assures.
     pub assuring_cores_bitvec: BitVec<u8, Lsb0>,
     /// `v`: The validator index.
     pub validator_index: ValidatorIndex,
-    /// `s`: The signature of the validator.
+    /// `s`: The signature of the validator, whose message includes the parent hash `H_P` of the block holding the entry.
     pub signature: Ed25519Sig,
 }
 
@@ -82,14 +79,10 @@ impl Ord for AssurancesXtEntry {
 
 impl JamEncode for AssurancesXtEntry {
     fn size_hint(&self) -> usize {
-        self.anchor_parent_hash.size_hint()
-            + CORE_COUNT.div_ceil(8)
-            + 2
-            + self.signature.size_hint()
+        CORE_COUNT.div_ceil(8) + 2 + self.signature.size_hint()
     }
 
     fn encode_to<W: JamOutput>(&self, dest: &mut W) -> Result<(), JamCodecError> {
-        self.anchor_parent_hash.encode_to(dest)?;
         self.assuring_cores_bitvec
             .encode_to_fixed(dest, CORE_COUNT)?;
         self.validator_index.encode_to_fixed(dest, 2)?;
@@ -101,7 +94,6 @@ impl JamEncode for AssurancesXtEntry {
 impl JamDecode for AssurancesXtEntry {
     fn decode<I: JamInput>(input: &mut I) -> Result<Self, JamCodecError> {
         Ok(Self {
-            anchor_parent_hash: BlockHeaderHash::decode(input)?,
             assuring_cores_bitvec: BitVec::decode_fixed(input, CORE_COUNT)?,
             validator_index: ValidatorIndex::decode_fixed(input, 2)?,
             signature: Ed25519Sig::decode(input)?,

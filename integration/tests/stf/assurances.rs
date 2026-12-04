@@ -168,7 +168,7 @@ generate_typed_tests! {
     assurance_for_not_engaged_core_1: "assurance_for_not_engaged_core-1.json",
 
     // Fail
-    // One assurance has a bad attestation parent hash.
+    // The assurances are signed for a parent hash other than the block parent, so their signatures do not verify.
     assurance_with_bad_attestation_parent_1: "assurance_with_bad_attestation_parent-1.json",
 
     // Fail

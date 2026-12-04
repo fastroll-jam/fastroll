@@ -139,7 +139,7 @@ async fn handle_validator_stats_accumulation(
             current_epoch_author_stats.tickets_count += xts.tickets.len() as u32;
             current_epoch_author_stats.preimages_count += xts.preimages.len() as u32;
             current_epoch_author_stats.preimage_data_octets_count +=
-                xts.preimages.total_preimage_data_len() as u32;
+                xts.preimages.total_preimage_data_len() as u64;
 
             for (validator_stats, validator_ed25519_key) in stats
                 .validator_stats

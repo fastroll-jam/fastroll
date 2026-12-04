@@ -5,9 +5,6 @@ use fr_transition::error::TransitionError;
 /// Converts FastRoll error types into test vector error code output
 pub fn map_error_to_custom_code(e: TransitionError) -> AssurancesErrorCode {
     match e {
-        TransitionError::XtError(XtError::InvalidAssuranceParentHash(_, _, _)) => {
-            AssurancesErrorCode::bad_attestation_parent
-        }
         TransitionError::XtError(XtError::InvalidValidatorIndex) => {
             AssurancesErrorCode::bad_validator_index
         }

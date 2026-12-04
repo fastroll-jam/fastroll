@@ -25,11 +25,10 @@ use std::{collections::HashSet, sync::Arc};
 /// - The length is at most `|κ|`, since assurer indices are unique and below `|κ|`.
 ///
 /// ## Entry Validation
-/// - `anchor_parent_hash`
-///   - Each entry's `anchor_parent_hash` must match the parent hash of the current block header.
 /// - `signature`
-///   - Each entry's `signature` must be a valid Ed25519 signature of a message that includes the
-///     parent hash and the `assuring_cores_bitvec`, signed by the public key corresponding to the `validator_index`.
+///   - Each entry's `signature` must be a valid Ed25519 signature of a message that includes the parent hash of the current block header
+///     and the `assuring_cores_bitvec`, signed by the public key corresponding to the `validator_index`.
+///   - An entry signed for another parent therefore fails this check.
 /// - `assuring_cores_bitvec`
 ///   - The `assuring_cores_bitvec` must only have bits set for cores that have pending reports
 ///     awaiting availability.
@@ -91,15 +90,6 @@ impl AssurancesXtValidator {
         entry: &AssurancesXtEntry,
         header_parent_hash: &BlockHeaderHash,
     ) -> Result<(), XtError> {
-        // Check the anchored parent hash
-        if &entry.anchor_parent_hash != header_parent_hash {
-            return Err(XtError::InvalidAssuranceParentHash(
-                entry.anchor_parent_hash.encode_hex(),
-                header_parent_hash.encode_hex(),
-                entry.validator_index,
-            ));
-        }
-
         // Verify the signature
         let mut buf = vec![];
         header_parent_hash.encode_to(&mut buf)?;
@@ -139,7 +129,7 @@ impl AssurancesXtValidator {
 mod tests {
     use super::*;
     use fr_block::types::extrinsics::assurances::AssurancesXtEntries;
-    use fr_common::ValidatorIndex;
+    use fr_common::{ByteEncodable, ValidatorIndex};
     use fr_crypto::types::{Ed25519Sig, ValidatorKey, ValidatorKeySet, ValidatorKeys};
     use fr_state::{test_utils::init_db_and_manager, types::ActiveSet};
     use std::error::Error;
@@ -148,15 +138,24 @@ mod tests {
     /// `|κ|`, the smallest set, which is below `MAX_VALIDATOR_COUNT` in every spec but `tiny`.
     const ACTIVE_VALIDATOR_COUNT: usize = 6;
 
-    /// Builds an assurances extrinsic of one entry by `validator_index`, anchored to the zero hash and assuring no core.
-    fn assurance_by(validator_index: ValidatorIndex) -> Result<AssurancesXt, Box<dyn Error>> {
+    /// Builds an assurances extrinsic with one entry per index of `validator_indices`, in that order.
+    /// Each entry assures no core, with a signature that never verifies.
+    fn assurances_by(validator_indices: &[ValidatorIndex]) -> Result<AssurancesXt, Box<dyn Error>> {
+        let entries = validator_indices
+            .iter()
+            .map(|validator_index| {
+                Ok(AssurancesXtEntry {
+                    assuring_cores_bitvec: JamDecodeFixed::decode_fixed(
+                        &mut [0; CORE_COUNT.div_ceil(8)].as_slice(),
+                        CORE_COUNT,
+                    )?,
+                    validator_index: *validator_index,
+                    signature: Ed25519Sig::from_slice(&[u8::MAX; 64])?,
+                })
+            })
+            .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
         Ok(AssurancesXt {
-            items: AssurancesXtEntries::try_from(vec![AssurancesXtEntry {
-                anchor_parent_hash: BlockHeaderHash::default(),
-                assuring_cores_bitvec: Default::default(),
-                validator_index,
-                signature: Ed25519Sig::default(),
-            }])?,
+            items: AssurancesXtEntries::try_from(entries)?,
         })
     }
 
@@ -173,22 +172,23 @@ mod tests {
         // The assurer indices are checked against the prior `κ`.
         state_manager.commit_dirty_cache().await?;
         let validator = AssurancesXtValidator::new(Arc::new(state_manager));
-        // The parent hash differs from every anchor, so an index below `|κ|` fails the anchor check instead.
-        let header_parent_hash = BlockHeaderHash::new([1; 32]);
+        let header_parent_hash = BlockHeaderHash::default();
 
+        // An index below `|κ|` fails the signature check instead.
         let last_assurer_index = (ACTIVE_VALIDATOR_COUNT - 1) as ValidatorIndex;
         let result = validator
-            .validate(&assurance_by(last_assurer_index)?, &header_parent_hash)
+            .validate(&assurances_by(&[last_assurer_index])?, &header_parent_hash)
             .await;
         assert!(
-            matches!(result, Err(XtError::InvalidAssuranceParentHash(..))),
+            matches!(result, Err(XtError::InvalidAssuranceSignature(_))),
             "{result:?}"
         );
 
+        // The entries are out of order, so only a check that runs before the order check reports the index.
         let first_invalid_assurer_index = ACTIVE_VALIDATOR_COUNT as ValidatorIndex;
         let result = validator
             .validate(
-                &assurance_by(first_invalid_assurer_index)?,
+                &assurances_by(&[first_invalid_assurer_index, 0])?,
                 &header_parent_hash,
             )
             .await;
