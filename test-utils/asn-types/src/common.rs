@@ -944,7 +944,7 @@ pub struct AsnActivityRecord {
     pub blocks: u32,
     pub tickets: u32,
     pub pre_images: u32,
-    pub pre_images_size: u32,
+    pub pre_images_size: u64,
     pub guarantees: u32,
     pub assurances: u32,
 }

@@ -41,7 +41,7 @@ impl Display for OnChainStatistics {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, JamEncode, JamDecode)]
 pub struct ValidatorStatsEntry {
     /// `b`: The number of blocks produced by the validator.
     pub blocks_produced_count: u32,
@@ -49,8 +49,8 @@ pub struct ValidatorStatsEntry {
     pub tickets_count: u32,
     /// `p`: The number of preimages introduced by the validator.
     pub preimages_count: u32,
-    /// `d`: The total number of octets across all preimages introduced by the validator.
-    pub preimage_data_octets_count: u32,
+    /// `d`: The total number of octets across all preimages introduced by the validator, which may exceed `2^32` within an epoch.
+    pub preimage_data_octets_count: u64,
     /// `g`: The number of reports guaranteed by the validator.
     pub guarantees_count: u32,
     /// `a`: The number of availability assurances made by the validator.
@@ -71,38 +71,6 @@ impl Display for ValidatorStatsEntry {
         writeln!(f, "\t  guarantees_count: {}", self.guarantees_count)?;
         writeln!(f, "\t  assurances_count: {}", self.assurances_count)?;
         write!(f, "\t}}")
-    }
-}
-
-impl JamEncode for ValidatorStatsEntry {
-    fn size_hint(&self) -> usize {
-        4 * 6
-    }
-
-    fn encode_to<T: JamOutput>(&self, dest: &mut T) -> Result<(), JamCodecError> {
-        self.blocks_produced_count.encode_to_fixed(dest, 4)?;
-        self.tickets_count.encode_to_fixed(dest, 4)?;
-        self.preimages_count.encode_to_fixed(dest, 4)?;
-        self.preimage_data_octets_count.encode_to_fixed(dest, 4)?;
-        self.guarantees_count.encode_to_fixed(dest, 4)?;
-        self.assurances_count.encode_to_fixed(dest, 4)?;
-        Ok(())
-    }
-}
-
-impl JamDecode for ValidatorStatsEntry {
-    fn decode<I: JamInput>(input: &mut I) -> Result<Self, JamCodecError>
-    where
-        Self: Sized,
-    {
-        Ok(Self {
-            blocks_produced_count: u32::decode_fixed(input, 4)?,
-            tickets_count: u32::decode_fixed(input, 4)?,
-            preimages_count: u32::decode_fixed(input, 4)?,
-            preimage_data_octets_count: u32::decode_fixed(input, 4)?,
-            guarantees_count: u32::decode_fixed(input, 4)?,
-            assurances_count: u32::decode_fixed(input, 4)?,
-        })
     }
 }
 
@@ -371,7 +339,7 @@ impl Display for ServiceStats {
     }
 }
 
-// FIXME: Workaround fixed-codec for service ids. This isn't aligned with GP but needed to pass traces test vectors.
+// Implemented manually since the service ids take 4 octets, unlike the variable-length statistics.
 impl JamEncode for ServiceStats {
     fn size_hint(&self) -> usize {
         // Sampling an entry to get the size hint of keys and values.
@@ -437,6 +405,31 @@ impl From<&AccumulateStats> for ServiceStats {
 impl ServiceStats {
     pub fn service_stats_entry_mut(&mut self, service_id: ServiceId) -> &mut ServiceStatsEntry {
         self.0.entry(service_id).or_default()
+    }
+}
+
+#[cfg(test)]
+mod validator_stats_tests {
+    use super::*;
+    use std::error::Error;
+
+    #[test]
+    fn test_encodes_each_field_as_variable_length_natural() -> Result<(), Box<dyn Error>> {
+        let entry = ValidatorStatsEntry {
+            blocks_produced_count: 1,
+            tickets_count: 2,
+            preimages_count: 3,
+            preimage_data_octets_count: 1 << 32,
+            guarantees_count: 5,
+            assurances_count: 6,
+        };
+
+        let encoded = entry.encode()?;
+
+        // `2^32` takes five octets, and each other field takes one.
+        assert_eq!(encoded, [1, 2, 3, 0xf1, 0, 0, 0, 0, 5, 6]);
+        assert_eq!(ValidatorStatsEntry::decode(&mut encoded.as_slice())?, entry);
+        Ok(())
     }
 }
 

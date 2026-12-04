@@ -31,6 +31,7 @@ Notable changes to FastRoll, per release. The format is based on [Keep a Changel
 - [GP v0.8.1] Report a refine error ahead of the oversize and bad-exports checks ([gavofyork/graypaper#568](https://github.com/gavofyork/graypaper/pull/568))
 - [GP v0.8.1] Raise the gas limits of the `full` chain spec to `G_A` 47,000,000, `G_I` 235,000,000, `G_R` 23,500,000,000 and `G_T` 16,450,000,000 ([gavofyork/graypaper#587](https://github.com/gavofyork/graypaper/pull/587))
 - [GP v0.8.1] Remove the parent hash from assurances, whose signature still binds them to the parent block ([gavofyork/graypaper#562](https://github.com/gavofyork/graypaper/pull/562))
+- [GP v0.8.1] Encode the validator statistics as variable-length naturals, and count preimage octets in 64 bits ([gavofyork/graypaper#564](https://github.com/gavofyork/graypaper/pull/564))
 - Rename the `fuzz` cargo feature to `allow-future-timeslots`, after the wall-clock timeslot check it skips (e.g. `--features "tiny,allow-future-timeslots"`)
 - Fail the build when more than one chain spec feature is enabled, instead of selecting `tiny` over `full`
 
