@@ -40,15 +40,9 @@ Notable changes to FastRoll, per release. The format is based on [Keep a Changel
 ### Fixed
 
 - Count only blob results toward the work-report output size, and export zero segments of the declared count for a work item with an error result, so the availability spec covers the `Σ m_e` export segments that the guarantees validation requires
-<<<<<<< HEAD
 - Sum the extrinsic octets of a service in 64 bits, since reports of a full spec block can hold more than `2^32` octets for one service
-=======
 - Validate the points of Bandersnatch signatures and public keys against the prime subgroup, as the Bandersnatch VRF specification requires, and put the padding point in the ring for the identity key
-<<<<<<< HEAD
->>>>>>> 684258e8 ([Crypto] Move to the Thin VRF of the Bandersnatch VRF specification draft 35)
-=======
 - Put the padding point in the ring for a Bandersnatch key outside the prime subgroup, which has no corresponding Bandersnatch point
->>>>>>> 2f435851 ([Crypto] Put the padding point in the ring for keys outside the prime subgroup)
 
 ## [0.2.0] - 2026-11-29
 
