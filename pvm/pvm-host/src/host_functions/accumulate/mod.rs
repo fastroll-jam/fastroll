@@ -2,7 +2,7 @@
 mod tests;
 
 use crate::{
-    context::{InvocationContext, NewAccountFields},
+    context::{partial_state::AccountBalance, InvocationContext, NewAccountFields},
     error::HostCallError,
     get_accumulate_x, get_mut_accumulate_y,
     host_functions::{
@@ -13,7 +13,7 @@ use crate::{
 };
 use fr_codec::prelude::*;
 use fr_common::{
-    is_validator_set_size, AuthHash, ByteArray, Hash32, Octets, ServiceId, TimeslotIndex,
+    is_validator_set_size, AuthHash, Balance, Hash32, Octets, ServiceId, TimeslotIndex,
     UnsignedGas, AUTH_QUEUE_SIZE, CORE_COUNT, HASH_SIZE, MAX_PREIMAGE_LENGTH,
     MIN_PUBLIC_SERVICE_ID, PREIMAGE_EXPIRATION_PERIOD, PUBLIC_KEY_SIZE, TRANSFER_MEMO_SIZE,
 };
@@ -28,7 +28,7 @@ use fr_pvm_core::state::{
 };
 use fr_pvm_types::{
     common::{MemAddress, RegValue},
-    invoke_args::DeferredTransfer,
+    invoke_args::{DeferredTransfer, TransferMemo},
     invoke_results::AccumulationOutputHash,
 };
 use fr_state::{
@@ -546,7 +546,11 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
         continue_ok!(gas)
     }
 
-    /// Transfers tokens from the accumulating service account to another service account.
+    /// Transfers tokens from a source service account to a destination service account.
+    /// The balance flags select the balance to debit and the balance to credit, which also decides who may transfer.
+    ///
+    /// A transfer with a memo is deferred, and the destination accumulates it in a later round.
+    /// A transfer without a memo (`o = 0`) is immediate, which needs the rights on both services.
     pub async fn host_transfer(
         vm: &VMState,
         state_provider: Arc<S>,
@@ -559,83 +563,140 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
 
         let gas = TRANSFER_BASE_GAS;
         check_out_of_gas!(vm.gas_counter, gas);
-        let transfer_gas_limit = vm.read_reg(9);
+        let amount = vm.read_reg(10);
+        let transfer_gas_limit = vm.read_reg(11);
 
         // --- Read from Memory (Err: Panic)
 
-        let Ok(offset) = vm.read_reg_as_mem_address(10) else {
-            host_call_panic!(gas)
+        let memo = if vm.read_reg(12) == 0 {
+            None
+        } else {
+            let Ok(offset) = vm.read_reg_as_mem_address(12) else {
+                host_call_panic!(gas)
+            };
+            if !vm
+                .memory
+                .is_address_range_readable(offset, TRANSFER_MEMO_SIZE)
+            {
+                host_call_panic!(gas)
+            }
+            let Ok(memo_encoded) = vm.memory.read_bytes(offset, TRANSFER_MEMO_SIZE) else {
+                host_call_panic!(gas)
+            };
+            Some(TransferMemo::decode(&mut memo_encoded.as_slice())?)
         };
-        if !vm
-            .memory
-            .is_address_range_readable(offset, TRANSFER_MEMO_SIZE)
-        {
-            host_call_panic!(gas)
-        }
-        let Ok(memo_encoded) = vm.memory.read_bytes(offset, TRANSFER_MEMO_SIZE) else {
-            host_call_panic!(gas)
-        };
-        let memo = ByteArray::<TRANSFER_MEMO_SIZE>::decode(&mut memo_encoded.as_slice())?;
+        let is_immediate = memo.is_none();
 
-        // --- Check Destination Service (Err: WHO)
+        // --- Check Source and Destination Services (Err: WHO)
 
-        let Ok(dest) = vm.read_reg_as_service_id(7) else {
+        let accounts_sandbox = &mut x.partial_state.accounts_sandbox;
+        let Some(source) = read_reg_as_service_id_or_caller(vm, 7, x.accumulate_host) else {
             continue_who!(gas)
         };
-        // Check the global state and the accumulate context partial state to confirm that the
-        // destination account exists.
-        let Some(dest_account_metadata) = x
-            .partial_state
-            .accounts_sandbox
-            .get_account_metadata(state_provider.clone(), dest)
+        let Some(destination) = read_reg_as_service_id_or_caller(vm, 8, x.accumulate_host) else {
+            continue_who!(gas)
+        };
+        let Some(source_supervisor) = accounts_sandbox
+            .effective_supervisor(state_provider.clone(), source)
             .await?
-            .cloned()
+        else {
+            continue_who!(gas)
+        };
+        let Some(destination_supervisor) = accounts_sandbox
+            .effective_supervisor(state_provider.clone(), destination)
+            .await?
         else {
             continue_who!(gas)
         };
 
+        // --- Check Balance Flags and Privileges (Err: HUH)
+
+        let Some(balances) = TransferBalances::from_flags(vm.read_reg(9)) else {
+            continue_huh!(gas)
+        };
+        if !balances.may_be_debited_by(x.accumulate_host, source, source_supervisor) {
+            continue_huh!(gas)
+        }
+        if is_immediate {
+            let is_within_one_balance =
+                source == destination && balances.debited == balances.credited;
+            if ![destination, destination_supervisor].contains(&x.accumulate_host)
+                || is_within_one_balance
+            {
+                continue_huh!(gas)
+            }
+        }
+
         // --- Check Transfer Gas Limit (Err: LOW)
 
-        let accumulator_metadata = x.get_accumulator_metadata(state_provider.clone()).await?;
-        let accumulator_balance = accumulator_metadata.balance();
-        let accumulator_threshold_balance = accumulator_metadata.threshold_balance();
-
-        if transfer_gas_limit < dest_account_metadata.gas_limit_on_transfer {
+        let destination_metadata = accounts_sandbox
+            .get_account_metadata(state_provider.clone(), destination)
+            .await?
+            .ok_or(HostCallError::AccountNotFound(destination))?; // unreachable (the service exists)
+        if !is_immediate && transfer_gas_limit < destination_metadata.gas_limit_on_transfer {
             continue_low!(gas)
         }
 
-        // --- Check Sender Balance (Err: CASH)
+        // --- Check Source Balance (Err: CASH)
 
-        let amount = vm.read_reg(8);
-        let Some(remaining_balance) = accumulator_balance.checked_sub(amount) else {
-            continue_cash!(gas)
+        let source_metadata = accounts_sandbox
+            .get_account_metadata(state_provider.clone(), source)
+            .await?
+            .ok_or(HostCallError::AccountNotFound(source))?; // unreachable (the service exists)
+                                                             // An immediate transfer between the balances of one service keeps their sum
+        let footprint_backing_loss = if is_immediate && source == destination {
+            0
+        } else {
+            amount
         };
-        if remaining_balance < accumulator_threshold_balance {
+        if !can_debit(
+            source_metadata,
+            balances.debited,
+            amount,
+            footprint_backing_loss,
+        ) {
             continue_cash!(gas)
         }
 
         // --- OK
 
-        // A successful transfer also charges its gas limit `l`
-        let successful_transfer_gas = gas.saturating_add(transfer_gas_limit);
+        // A successful deferred transfer also charges its gas limit `l`
+        let successful_transfer_gas = if is_immediate {
+            gas
+        } else {
+            gas.saturating_add(transfer_gas_limit)
+        };
         check_out_of_gas!(vm.gas_counter, successful_transfer_gas);
 
-        x.subtract_accumulator_balance(state_provider, amount)
+        x.partial_state
+            .subtract_account_balance(state_provider.clone(), source, balances.debited, amount)
             .await?;
-
-        let transfer = DeferredTransfer {
-            from: x.accumulate_host,
-            to: dest,
-            credits_supervisor_balance: false,
-            amount,
-            memo,
-            gas_limit: transfer_gas_limit,
-        };
-
-        x.add_deferred_transfer(transfer);
+        x.modified_service_ids.insert(source);
+        match memo {
+            Some(memo) => x.add_deferred_transfer(DeferredTransfer {
+                from: source,
+                to: destination,
+                credits_supervisor_balance: balances.credited == AccountBalance::Supervisor,
+                amount,
+                memo,
+                gas_limit: transfer_gas_limit,
+            }),
+            None => {
+                x.partial_state
+                    .saturating_add_account_balance(
+                        state_provider,
+                        destination,
+                        balances.credited,
+                        amount,
+                    )
+                    .await?;
+                x.modified_service_ids.insert(destination);
+            }
+        }
         tracing::debug!(
-            "TRANSFER from={} to={dest} amount={amount}",
-            x.accumulate_host
+            "TRANSFER from={source} ({:?} balance) to={destination} ({:?} balance) amount={amount} immediate={is_immediate}",
+            balances.debited,
+            balances.credited,
         );
         continue_ok!(successful_transfer_gas)
     }
@@ -1345,4 +1406,51 @@ fn read_reg_as_preimage_length(vm: &VMState, index: RegIndex) -> Option<u32> {
     vm.read_reg_as_u32(index)
         .ok()
         .filter(|&length| length <= MAX_PREIMAGE_LENGTH)
+}
+
+/// Balances to debit at the source and to credit at the destination, selected by the balance flags `x` of a host call.
+struct TransferBalances {
+    debited: AccountBalance,
+    credited: AccountBalance,
+}
+
+impl TransferBalances {
+    /// Decodes the balance flags, where bit 0 debits and bit 1 credits the supervisor balance.
+    /// Returns `None` for a value above 3.
+    fn from_flags(flags: RegValue) -> Option<Self> {
+        let (debited, credited) = match flags {
+            0 => (AccountBalance::Regular, AccountBalance::Regular),
+            1 => (AccountBalance::Supervisor, AccountBalance::Regular),
+            2 => (AccountBalance::Regular, AccountBalance::Supervisor),
+            3 => (AccountBalance::Supervisor, AccountBalance::Supervisor),
+            _ => return None,
+        };
+        Some(Self { debited, credited })
+    }
+
+    /// Returns whether the accumulate host may debit the source.
+    /// Only the effective supervisor of the source may debit its supervisor balance.
+    fn may_be_debited_by(
+        &self,
+        accumulate_host: ServiceId,
+        source: ServiceId,
+        source_supervisor: ServiceId,
+    ) -> bool {
+        match self.debited {
+            AccountBalance::Regular => [source, source_supervisor].contains(&accumulate_host),
+            AccountBalance::Supervisor => accumulate_host == source_supervisor,
+        }
+    }
+}
+
+/// Returns whether the account holds `amount` in its `debited` balance, and still covers its threshold balance when its balances lose `footprint_backing_loss` in total.
+fn can_debit(
+    metadata: &AccountMetadata,
+    debited: AccountBalance,
+    amount: Balance,
+    footprint_backing_loss: Balance,
+) -> bool {
+    amount <= debited.of(metadata)
+        && metadata.footprint_backing_balance()
+            >= metadata.threshold_balance_unbounded() + u128::from(footprint_backing_loss)
 }

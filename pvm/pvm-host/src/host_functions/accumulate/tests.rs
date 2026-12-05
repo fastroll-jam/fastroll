@@ -2499,276 +2499,425 @@ mod upgrade_tests {
 mod transfer_tests {
     use super::*;
 
+    const ACCUMULATE_HOST: ServiceId = 1;
+    /// A supervisor other than the accumulate host
+    const OTHER_SUPERVISOR: ServiceId = 5;
+
     struct TransferTestFixture {
-        accumulate_host: ServiceId,
-        accumulate_host_balance: Balance,
-        transfer_destination: RegValue,
-        transfer_amount: RegValue,
-        transfer_gas_limit: RegValue,
-        memo_offset: MemAddress,
+        source_reg: RegValue,
+        source: ServiceId,
+        source_supervisor: ServiceId,
+        source_balances: (Balance, Balance),
+        destination_reg: RegValue,
+        destination: ServiceId,
+        destination_supervisor: ServiceId,
+        destination_balances: (Balance, Balance),
+        balance_flags: RegValue,
+        amount: Balance,
+        gas_limit: UnsignedGas,
+        /// Transfers immediately, i.e. without a memo, if true
+        is_immediate: bool,
+        is_memo_readable: bool,
         memo: TransferMemo,
-        mem_readable_range: Range<MemAddress>,
     }
 
     impl Default for TransferTestFixture {
         fn default() -> Self {
-            let memo_offset = (INIT_ZONE_SIZE + PAGE_SIZE) as MemAddress;
-            let mem_readable_range = memo_offset..memo_offset + TRANSFER_MEMO_SIZE as MemAddress;
             Self {
-                accumulate_host: 1,
-                accumulate_host_balance: 1_000_000,
-                transfer_destination: 2,
-                transfer_amount: 50_000,
-                transfer_gas_limit: 100,
-                memo_offset,
+                source_reg: RegValue::MAX,
+                source: ACCUMULATE_HOST,
+                source_supervisor: OTHER_SUPERVISOR,
+                source_balances: (1_000_000, 2_000_000),
+                destination_reg: 3,
+                destination: 3,
+                destination_supervisor: OTHER_SUPERVISOR,
+                destination_balances: (300, 400),
+                balance_flags: 0,
+                amount: 50_000,
+                gas_limit: 100,
+                is_immediate: false,
+                is_memo_readable: true,
                 memo: TransferMemo::from_hex("0x616263").unwrap(),
-                mem_readable_range,
             }
         }
+    }
+
+    /// Host-call result and partial state after a transfer. Balances are pairs of the regular and supervisor balances.
+    struct TransferOutcome {
+        result: HostCallResult,
+        source_balances: (Balance, Balance),
+        destination_balances: (Balance, Balance),
+        deferred_transfers: Vec<DeferredTransfer>,
+        context: InvocationContext<MockStateManager>,
     }
 
     impl TransferTestFixture {
-        fn prepare_vm_builder(&self) -> Result<VMStateBuilder, Box<dyn Error>> {
-            VMStateBuilder::builder()
+        /// Fixture of a transfer from service 2 to service 3, both with the given supervisors.
+        fn between_services(
+            source_supervisor: ServiceId,
+            destination_supervisor: ServiceId,
+        ) -> Self {
+            Self {
+                source_reg: 2,
+                source: 2,
+                source_supervisor,
+                destination_supervisor,
+                ..Default::default()
+            }
+        }
+
+        async fn transfer(&self) -> Result<TransferOutcome, Box<dyn Error>> {
+            let memo_offset = (INIT_ZONE_SIZE + PAGE_SIZE) as MemAddress;
+            let memo_offset_reg = if self.is_immediate { 0 } else { memo_offset };
+            let mut vm_builder = VMStateBuilder::builder()
                 .with_pc(0)
                 .with_gas_counter(100_000)
-                .with_reg(7, self.transfer_destination)
-                .with_reg(8, self.transfer_amount)
-                .with_reg(9, self.transfer_gas_limit)
-                .with_reg(10, self.memo_offset)
-                .with_mem_data(self.memo_offset, self.memo.as_slice())
-        }
-
-        fn prepare_state_provider(&self) -> MockStateManager {
-            MockStateManager::builder()
-                .with_empty_account(self.accumulate_host)
-                .with_balance(self.accumulate_host, self.accumulate_host_balance)
-                .with_account(
-                    self.transfer_destination as ServiceId,
-                    AccountMetadata {
-                        gas_limit_on_transfer: 100,
-                        ..Default::default()
-                    },
-                )
-        }
-
-        async fn prepare_invocation_context(
-            &self,
-            state_provider: Arc<MockStateManager>,
-        ) -> Result<InvocationContext<MockStateManager>, Box<dyn Error>> {
-            Ok(
-                InvocationContextBuilder::accumulate_context_builder_default(
-                    state_provider,
-                    self.accumulate_host,
-                )
-                .await?
-                .build(),
+                .with_reg(7, self.source_reg)
+                .with_reg(8, self.destination_reg)
+                .with_reg(9, self.balance_flags)
+                .with_reg(10, self.amount)
+                .with_reg(11, self.gas_limit)
+                .with_reg(12, memo_offset_reg)
+                .with_mem_data(memo_offset, self.memo.as_slice())?;
+            if self.is_memo_readable {
+                vm_builder = vm_builder.with_mem_readable_range(
+                    memo_offset..memo_offset + TRANSFER_MEMO_SIZE as MemAddress,
+                )?;
+            }
+            let vm = vm_builder.build();
+            let account_of =
+                |supervisor_service_id, (balance, supervisor_balance)| AccountMetadata {
+                    supervisor_service_id,
+                    balance,
+                    supervisor_balance,
+                    gas_limit_on_transfer: 100,
+                    ..Default::default()
+                };
+            let state_provider = Arc::new(
+                MockStateManager::builder()
+                    .with_empty_account(ACCUMULATE_HOST)
+                    .with_empty_account(OTHER_SUPERVISOR)
+                    .with_account(
+                        self.destination,
+                        account_of(self.destination_supervisor, self.destination_balances),
+                    )
+                    .with_account(
+                        self.source,
+                        account_of(self.source_supervisor, self.source_balances),
+                    ),
+            );
+            let mut context = InvocationContextBuilder::accumulate_context_builder_default(
+                state_provider.clone(),
+                ACCUMULATE_HOST,
             )
+            .await?
+            .build();
+
+            let result = AccumulateHostFunction::<MockStateManager>::host_transfer(
+                &vm,
+                state_provider.clone(),
+                &mut context,
+            )
+            .await?;
+
+            let x = context.get_mut_accumulate_x().unwrap();
+            let mut balances = Vec::new();
+            for service_id in [self.source, self.destination] {
+                let metadata = x
+                    .partial_state
+                    .accounts_sandbox
+                    .get_account_metadata(state_provider.clone(), service_id)
+                    .await?
+                    .expect("Service must exist in the partial state");
+                balances.push((metadata.balance, metadata.supervisor_balance));
+            }
+            Ok(TransferOutcome {
+                result,
+                source_balances: balances[0],
+                destination_balances: balances[1],
+                deferred_transfers: x.deferred_transfers.clone(),
+                context,
+            })
         }
 
-        fn host_call_result_successful(&self) -> HostCallResult {
-            HostCallResult {
-                exit_reason: ExitReason::Continue,
-                vm_change: HostCallVMStateChange {
-                    gas_charge: TRANSFER_BASE_GAS + self.transfer_gas_limit,
-                    r7_write: Some(HostCallReturnCode::OK as RegValue),
-                    r8_write: None,
-                    memory_write: None,
-                    writable_pages: None,
-                },
+        /// Balances of the source after a debit of `amount`.
+        fn debited_source_balances(&self) -> (Balance, Balance) {
+            let (balance, supervisor_balance) = self.source_balances;
+            match self.balance_flags {
+                0 | 2 => (balance - self.amount, supervisor_balance),
+                _ => (balance, supervisor_balance - self.amount),
             }
         }
 
-        fn host_call_result_panic(&self) -> HostCallResult {
-            HostCallResult {
-                exit_reason: ExitReason::Panic,
-                vm_change: HostCallVMStateChange {
-                    gas_charge: TRANSFER_BASE_GAS,
-                    r7_write: None,
-                    r8_write: None,
-                    memory_write: None,
-                    writable_pages: None,
-                },
+        /// Balances of the destination after an immediate credit of `amount`.
+        fn credited_destination_balances(&self) -> (Balance, Balance) {
+            let (balance, supervisor_balance) = self.destination_balances;
+            match self.balance_flags {
+                0 | 1 => (balance + self.amount, supervisor_balance),
+                _ => (balance, supervisor_balance + self.amount),
             }
         }
 
-        fn host_call_result_who(&self) -> HostCallResult {
-            HostCallResult {
-                exit_reason: ExitReason::Continue,
-                vm_change: HostCallVMStateChange {
-                    gas_charge: TRANSFER_BASE_GAS,
-                    r7_write: Some(HostCallReturnCode::WHO as RegValue),
-                    r8_write: None,
-                    memory_write: None,
-                    writable_pages: None,
-                },
-            }
+        /// Asserts that the transfer gives `return_code` and changes nothing.
+        async fn assert_rejected(
+            &self,
+            return_code: HostCallReturnCode,
+        ) -> Result<(), Box<dyn Error>> {
+            let outcome = self.transfer().await?;
+            assert_eq!(
+                outcome.result,
+                HostCallResult::continue_with_return_code_and_gas(return_code, TRANSFER_BASE_GAS)
+            );
+            self.assert_unchanged(&outcome);
+            Ok(())
         }
 
-        fn host_call_result_low(&self) -> HostCallResult {
-            HostCallResult {
-                exit_reason: ExitReason::Continue,
-                vm_change: HostCallVMStateChange {
-                    gas_charge: TRANSFER_BASE_GAS,
-                    r7_write: Some(HostCallReturnCode::LOW as RegValue),
-                    r8_write: None,
-                    memory_write: None,
-                    writable_pages: None,
-                },
-            }
+        fn assert_unchanged(&self, outcome: &TransferOutcome) {
+            assert_eq!(outcome.source_balances, self.source_balances);
+            assert_eq!(outcome.destination_balances, self.destination_balances);
+            assert!(outcome.deferred_transfers.is_empty());
+            assert_modified_services(&outcome.context, &[]);
         }
 
-        fn host_call_result_cash(&self) -> HostCallResult {
-            HostCallResult {
-                exit_reason: ExitReason::Continue,
-                vm_change: HostCallVMStateChange {
-                    gas_charge: TRANSFER_BASE_GAS,
-                    r7_write: Some(HostCallReturnCode::CASH as RegValue),
-                    r8_write: None,
-                    memory_write: None,
-                    writable_pages: None,
-                },
-            }
-        }
-
-        fn expected_deferred_transfer(&self) -> DeferredTransfer {
-            DeferredTransfer {
-                from: self.accumulate_host,
-                to: self.transfer_destination as ServiceId,
-                credits_supervisor_balance: false,
-                amount: self.transfer_amount,
-                memo: TransferMemo::try_from(self.memo.clone()).unwrap(),
-                gas_limit: self.transfer_gas_limit,
-            }
+        async fn assert_ok(&self) -> Result<TransferOutcome, Box<dyn Error>> {
+            let outcome = self.transfer().await?;
+            let gas = if self.is_immediate {
+                TRANSFER_BASE_GAS
+            } else {
+                TRANSFER_BASE_GAS + self.gas_limit
+            };
+            assert_eq!(
+                outcome.result,
+                HostCallResult::continue_with_return_code_and_gas(HostCallReturnCode::OK, gas)
+            );
+            Ok(outcome)
         }
     }
 
     #[tokio::test]
-    async fn test_transfer_successful() -> Result<(), Box<dyn Error>> {
+    async fn test_transfer_deferred_by_balance_flags() -> Result<(), Box<dyn Error>> {
         setup_tracing();
-        let fixture = TransferTestFixture::default();
-        let vm = fixture
-            .prepare_vm_builder()?
-            .with_mem_readable_range(fixture.mem_readable_range.clone())?
-            .build();
-        let state_provider = Arc::new(fixture.prepare_state_provider());
-        let mut context = fixture
-            .prepare_invocation_context(state_provider.clone())
-            .await?;
+        for balance_flags in 0..=3 {
+            let fixture = TransferTestFixture {
+                balance_flags,
+                ..TransferTestFixture::between_services(ACCUMULATE_HOST, OTHER_SUPERVISOR)
+            };
+            let outcome = fixture.assert_ok().await?;
+            assert_eq!(outcome.source_balances, fixture.debited_source_balances());
+            assert_eq!(outcome.destination_balances, fixture.destination_balances);
+            assert_eq!(
+                outcome.deferred_transfers,
+                vec![DeferredTransfer {
+                    from: fixture.source,
+                    to: fixture.destination,
+                    credits_supervisor_balance: [2, 3].contains(&balance_flags),
+                    amount: fixture.amount,
+                    memo: fixture.memo.clone(),
+                    gas_limit: fixture.gas_limit,
+                }]
+            );
+            assert_modified_services(&outcome.context, &[fixture.source]);
+        }
+        Ok(())
+    }
 
-        // Check host-call result
-        let res = AccumulateHostFunction::<MockStateManager>::host_transfer(
-            &vm,
-            state_provider.clone(),
-            &mut context,
-        )
+    #[tokio::test]
+    async fn test_transfer_immediate_by_balance_flags() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        for balance_flags in 0..=3 {
+            let fixture = TransferTestFixture {
+                balance_flags,
+                is_immediate: true,
+                // Below the minimum of the destination, which holds only for a deferred transfer
+                gas_limit: 0,
+                ..TransferTestFixture::between_services(ACCUMULATE_HOST, ACCUMULATE_HOST)
+            };
+            let outcome = fixture.assert_ok().await?;
+            assert_eq!(outcome.source_balances, fixture.debited_source_balances());
+            assert_eq!(
+                outcome.destination_balances,
+                fixture.credited_destination_balances()
+            );
+            assert!(outcome.deferred_transfers.is_empty());
+            assert_modified_services(&outcome.context, &[fixture.source, fixture.destination]);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_transfer_zero_amount_modifies_services() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        for (is_immediate, modified_services) in [(false, &[2][..]), (true, &[2, 3])] {
+            let fixture = TransferTestFixture {
+                amount: 0,
+                is_immediate,
+                ..TransferTestFixture::between_services(ACCUMULATE_HOST, ACCUMULATE_HOST)
+            };
+            let outcome = fixture.assert_ok().await?;
+            assert_modified_services(&outcome.context, modified_services);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_transfer_source_privilege() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        // Whether the transfer is allowed for the balance flags 0 to 3
+        for (fixture, allowed_by_flags) in [
+            // From the accumulate host under another supervisor
+            (TransferTestFixture::default(), [true, false, true, false]),
+            // From the accumulate host under itself
+            (
+                TransferTestFixture {
+                    source_supervisor: ACCUMULATE_HOST,
+                    ..Default::default()
+                },
+                [true; 4],
+            ),
+            // From a service under another supervisor
+            (
+                TransferTestFixture::between_services(OTHER_SUPERVISOR, OTHER_SUPERVISOR),
+                [false; 4],
+            ),
+        ] {
+            for (balance_flags, is_allowed) in (0..).zip(allowed_by_flags) {
+                let fixture = TransferTestFixture {
+                    balance_flags,
+                    memo: fixture.memo.clone(),
+                    ..fixture
+                };
+                if is_allowed {
+                    fixture.assert_ok().await?;
+                } else {
+                    fixture.assert_rejected(HostCallReturnCode::HUH).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_transfer_immediate_destination_privilege() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        // To a service under another supervisor
+        TransferTestFixture {
+            is_immediate: true,
+            ..Default::default()
+        }
+        .assert_rejected(HostCallReturnCode::HUH)
         .await?;
-        assert_eq!(res, fixture.host_call_result_successful());
 
-        // Check partial state after host-call
-        let x = context.get_mut_accumulate_x().unwrap();
-        // Deferred transfer added
+        // To the accumulate host under another supervisor
+        let fixture = TransferTestFixture {
+            is_immediate: true,
+            destination_reg: RegValue::MAX,
+            destination: ACCUMULATE_HOST,
+            ..TransferTestFixture::between_services(ACCUMULATE_HOST, OTHER_SUPERVISOR)
+        };
+        let outcome = fixture.assert_ok().await?;
         assert_eq!(
-            x.deferred_transfers[x.deferred_transfers.len() - 1].clone(),
-            fixture.expected_deferred_transfer()
-        );
-        // Sender balance deducted
-        assert_eq!(
-            x.partial_state
-                .accounts_sandbox
-                .get_account_metadata(state_provider, fixture.accumulate_host)
-                .await?
-                .expect("Accumulate host must exist in the partial state")
-                .balance,
-            fixture.accumulate_host_balance - fixture.transfer_amount
+            outcome.destination_balances,
+            fixture.credited_destination_balances()
         );
         Ok(())
     }
 
     #[tokio::test]
-    async fn test_transfer_mem_not_readable() -> Result<(), Box<dyn Error>> {
+    async fn test_transfer_immediate_within_one_service() -> Result<(), Box<dyn Error>> {
         setup_tracing();
-        let fixture = TransferTestFixture::default();
-        let vm = fixture.prepare_vm_builder()?.build();
-        let state_provider = Arc::new(fixture.prepare_state_provider());
-        let mut context = fixture
-            .prepare_invocation_context(state_provider.clone())
-            .await?;
-
-        let x = context.get_accumulate_x().unwrap();
-        let prev_deferred_transfers = x.deferred_transfers.clone();
-
-        // Check host-call result
-        let res = AccumulateHostFunction::<MockStateManager>::host_transfer(
-            &vm,
-            state_provider.clone(),
-            &mut context,
-        )
-        .await?;
-        assert_eq!(res, fixture.host_call_result_panic());
-
-        // Check partial state after host-call
-        let x = context.get_mut_accumulate_x().unwrap();
-        // Deferred transfer not added
-        assert_eq!(x.deferred_transfers, prev_deferred_transfers);
-        // Sender balance unchanged
-        assert_eq!(
-            x.partial_state
-                .accounts_sandbox
-                .get_account_metadata(state_provider, fixture.accumulate_host)
-                .await?
-                .expect("Accumulate host must exist in the partial state")
-                .balance,
-            fixture.accumulate_host_balance
-        );
+        // The sum of the balances stays at the threshold balance `B_S`
+        let source_balances = (MIN_BASIC_BALANCE - 40, 40);
+        for (balance_flags, expected_balances) in [
+            (0, None),
+            (1, Some((MIN_BASIC_BALANCE - 10, 10))),
+            (2, Some((MIN_BASIC_BALANCE - 70, 70))),
+            (3, None),
+        ] {
+            let fixture = TransferTestFixture {
+                source_supervisor: ACCUMULATE_HOST,
+                source_balances,
+                destination_reg: RegValue::MAX,
+                destination: ACCUMULATE_HOST,
+                destination_balances: source_balances,
+                balance_flags,
+                amount: 30,
+                is_immediate: true,
+                ..Default::default()
+            };
+            match expected_balances {
+                Some(expected_balances) => {
+                    let outcome = fixture.assert_ok().await?;
+                    assert_eq!(outcome.source_balances, expected_balances);
+                    assert_modified_services(&outcome.context, &[ACCUMULATE_HOST]);
+                }
+                None => fixture.assert_rejected(HostCallReturnCode::HUH).await?,
+            }
+        }
         Ok(())
     }
 
     #[tokio::test]
-    async fn test_transfer_destination_not_found() -> Result<(), Box<dyn Error>> {
+    async fn test_transfer_immediate_credit_saturates() -> Result<(), Box<dyn Error>> {
         setup_tracing();
-        let mut fixture = TransferTestFixture::default();
+        let fixture = TransferTestFixture {
+            destination_balances: (Balance::MAX - 10, 0),
+            is_immediate: true,
+            ..TransferTestFixture::between_services(ACCUMULATE_HOST, ACCUMULATE_HOST)
+        };
+        let outcome = fixture.assert_ok().await?;
+        assert_eq!(outcome.destination_balances, (Balance::MAX, 0));
+        Ok(())
+    }
 
-        let state_provider = Arc::new(fixture.prepare_state_provider());
-
-        // Change transfer destination to an account that doesn't exist in the `MockStateManager`
-        fixture.transfer_destination = 3;
-
-        let vm = fixture
-            .prepare_vm_builder()?
-            .with_mem_readable_range(fixture.mem_readable_range.clone())?
-            .build();
-
-        let mut context = fixture
-            .prepare_invocation_context(state_provider.clone())
+    #[tokio::test]
+    async fn test_transfer_balance_flags_out_of_range_returns_huh() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        for balance_flags in [4, RegValue::MAX] {
+            TransferTestFixture {
+                balance_flags,
+                ..TransferTestFixture::between_services(ACCUMULATE_HOST, OTHER_SUPERVISOR)
+            }
+            .assert_rejected(HostCallReturnCode::HUH)
             .await?;
+        }
+        Ok(())
+    }
 
-        let x = context.get_accumulate_x().unwrap();
-        let prev_deferred_transfers = x.deferred_transfers.clone();
-
-        // Check host-call result
-        let res = AccumulateHostFunction::<MockStateManager>::host_transfer(
-            &vm,
-            state_provider.clone(),
-            &mut context,
-        )
-        .await?;
-        assert_eq!(res, fixture.host_call_result_who());
-
-        // Check partial state after host-call
-        let x = context.get_mut_accumulate_x().unwrap();
-        // Deferred transfer not added
-        assert_eq!(x.deferred_transfers, prev_deferred_transfers);
-        // Sender balance unchanged
+    #[tokio::test]
+    async fn test_transfer_mem_not_readable_panics() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        let fixture = TransferTestFixture {
+            is_memo_readable: false,
+            // `WHO` follows the panic
+            destination_reg: 4,
+            ..Default::default()
+        };
+        let outcome = fixture.transfer().await?;
         assert_eq!(
-            x.partial_state
-                .accounts_sandbox
-                .get_account_metadata(state_provider, fixture.accumulate_host)
-                .await?
-                .expect("Accumulate host must exist in the partial state")
-                .balance,
-            fixture.accumulate_host_balance
+            outcome.result,
+            HostCallResult::panic_with_gas(TRANSFER_BASE_GAS)
         );
+        fixture.assert_unchanged(&outcome);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_transfer_service_not_found() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        // No service has the id 4, and `2^32 + 3` names no service even though service 3 exists
+        for service_id_reg in [4, (1 << 32) + 3] {
+            for (source_reg, destination_reg) in [(service_id_reg, 3), (3, service_id_reg)] {
+                TransferTestFixture {
+                    source_reg,
+                    destination_reg,
+                    // `HUH` follows `WHO`
+                    balance_flags: 4,
+                    ..Default::default()
+                }
+                .assert_rejected(HostCallReturnCode::WHO)
+                .await?;
+            }
+        }
         Ok(())
     }
 
@@ -2776,89 +2925,59 @@ mod transfer_tests {
     async fn test_transfer_low_gas_limit() -> Result<(), Box<dyn Error>> {
         setup_tracing();
         let fixture = TransferTestFixture {
-            transfer_gas_limit: 50,
+            gas_limit: 99,
+            // `CASH` follows `LOW`
+            source_balances: (0, 0),
             ..Default::default()
         };
-        let vm = fixture
-            .prepare_vm_builder()?
-            .with_mem_readable_range(fixture.mem_readable_range.clone())?
-            .build();
-        let state_provider = Arc::new(fixture.prepare_state_provider());
-        let mut context = fixture
-            .prepare_invocation_context(state_provider.clone())
-            .await?;
-
-        let x = context.get_accumulate_x().unwrap();
-        let prev_deferred_transfers = x.deferred_transfers.clone();
-
-        // Check host-call result
-        let res = AccumulateHostFunction::<MockStateManager>::host_transfer(
-            &vm,
-            state_provider.clone(),
-            &mut context,
-        )
-        .await?;
-        assert_eq!(res, fixture.host_call_result_low());
-
-        // Check partial state after host-call
-        let x = context.get_mut_accumulate_x().unwrap();
-        // Deferred transfer not added
-        assert_eq!(x.deferred_transfers, prev_deferred_transfers);
-        // Sender balance unchanged
-        assert_eq!(
-            x.partial_state
-                .accounts_sandbox
-                .get_account_metadata(state_provider, fixture.accumulate_host)
-                .await?
-                .expect("Accumulate host must exist in the partial state")
-                .balance,
-            fixture.accumulate_host_balance
-        );
-        Ok(())
+        fixture.assert_rejected(HostCallReturnCode::LOW).await?;
+        // `HUH` precedes `LOW`
+        TransferTestFixture {
+            balance_flags: 1,
+            ..fixture
+        }
+        .assert_rejected(HostCallReturnCode::HUH)
+        .await
     }
 
     #[tokio::test]
     async fn test_transfer_insufficient_balance() -> Result<(), Box<dyn Error>> {
         setup_tracing();
+        // The threshold balance is `B_S` (100)
+        for (balance_flags, source_balances, max_amount) in [
+            // Bounded by the debited balance
+            (0, (50, 1_000), 50),
+            (1, (1_000, 50), 50),
+            // Bounded by the threshold balance of the sum
+            (0, (150, 0), 50),
+            (0, (140, 20), 60),
+            (1, (60, 90), 50),
+            (3, (0, 150), 50),
+        ] {
+            let fixture_of = |amount| TransferTestFixture {
+                source_balances,
+                balance_flags,
+                amount,
+                ..TransferTestFixture::between_services(ACCUMULATE_HOST, OTHER_SUPERVISOR)
+            };
+            fixture_of(max_amount).assert_ok().await?;
+            fixture_of(max_amount + 1)
+                .assert_rejected(HostCallReturnCode::CASH)
+                .await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_transfer_gas_limit_above_remaining_gas() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
         let fixture = TransferTestFixture {
-            accumulate_host_balance: 0, // Insufficient balance
+            gas_limit: 100_000,
             ..Default::default()
         };
-        let vm = fixture
-            .prepare_vm_builder()?
-            .with_mem_readable_range(fixture.mem_readable_range.clone())?
-            .build();
-        let state_provider = Arc::new(fixture.prepare_state_provider());
-        let mut context = fixture
-            .prepare_invocation_context(state_provider.clone())
-            .await?;
-
-        let x = context.get_accumulate_x().unwrap();
-        let prev_deferred_transfers = x.deferred_transfers.clone();
-
-        // Check host-call result
-        let res = AccumulateHostFunction::<MockStateManager>::host_transfer(
-            &vm,
-            state_provider.clone(),
-            &mut context,
-        )
-        .await?;
-        assert_eq!(res, fixture.host_call_result_cash());
-
-        // Check partial state after host-call
-        let x = context.get_mut_accumulate_x().unwrap();
-        // Deferred transfer not added
-        assert_eq!(x.deferred_transfers, prev_deferred_transfers);
-        // Sender balance unchanged
-        assert_eq!(
-            x.partial_state
-                .accounts_sandbox
-                .get_account_metadata(state_provider, fixture.accumulate_host)
-                .await?
-                .expect("Accumulate host must exist in the partial state")
-                .balance,
-            fixture.accumulate_host_balance
-        );
+        let outcome = fixture.transfer().await?;
+        assert_eq!(outcome.result, HostCallResult::out_of_gas_with_gas(100_000));
+        fixture.assert_unchanged(&outcome);
         Ok(())
     }
 }

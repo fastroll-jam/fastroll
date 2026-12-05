@@ -1280,6 +1280,15 @@ pub enum AccountBalance {
     Supervisor,
 }
 
+impl AccountBalance {
+    pub fn of(self, metadata: &AccountMetadata) -> Balance {
+        match self {
+            Self::Regular => metadata.balance,
+            Self::Supervisor => metadata.supervisor_balance,
+        }
+    }
+}
+
 /// Represents a mutable copy of a subset of the global state used during the accumulation process.
 ///
 /// This provides a sandboxed environment for performing state mutations safely, yielding the final
