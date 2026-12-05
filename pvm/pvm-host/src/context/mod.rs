@@ -369,17 +369,6 @@ impl<S: HostStateProvider> AccumulateHostContext<S> {
         self.partial_state.new_staging_set = Some(staging_set);
     }
 
-    pub async fn add_accumulator_balance(
-        &mut self,
-        state_provider: Arc<S>,
-        amount: Balance,
-    ) -> Result<(), HostCallError> {
-        self.partial_state
-            .add_account_balance(state_provider, self.accumulate_host, amount)
-            .await?;
-        Ok(())
-    }
-
     /// Adds a new _regular_ service account with the `next_new_service_id`
     /// kept in the accumulation context.
     pub async fn add_new_regular_account(

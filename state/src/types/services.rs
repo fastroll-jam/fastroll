@@ -203,10 +203,6 @@ impl JamDecode for AccountMetadata {
 }
 
 impl AccountMetadata {
-    pub fn balance(&self) -> Balance {
-        self.balance
-    }
-
     /// Get the account threshold balance (t), saturating at `2^64 − 1`
     pub fn threshold_balance(&self) -> Balance {
         Balance::try_from(self.threshold_balance_unbounded()).unwrap_or(Balance::MAX)

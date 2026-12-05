@@ -744,7 +744,8 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
         continue_ok!(successful_transfer_gas)
     }
 
-    /// Completely removes a service account from the global state.
+    /// Completely removes a service account without items from the global state, and pays both of its balances out to the accumulate host.
+    /// Only the effective supervisor may eject a service other than itself, and not at the timeslot of its creation.
     pub async fn host_eject(
         vm: &VMState,
         state_provider: Arc<S>,
@@ -755,87 +756,57 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
         let gas = EJECT_GAS;
         check_out_of_gas!(vm.gas_counter, gas);
         let x = get_mut_accumulate_x!(context);
+        let accounts_sandbox = &mut x.partial_state.accounts_sandbox;
 
-        // --- Read from Memory (Err: Panic)
+        // --- Check Service (Err: WHO)
 
-        let Ok(offset) = vm.read_reg_as_mem_address(8) else {
-            host_call_panic!(gas)
-        };
-        if !vm.memory.is_address_range_readable(offset, HASH_SIZE) {
-            host_call_panic!(gas)
-        }
-        let Ok(preimage_hash_octets) = vm.memory.read_bytes(offset, HASH_SIZE) else {
-            host_call_panic!(gas)
-        };
-        let preimage_hash = Hash32::decode(&mut preimage_hash_octets.as_slice())?;
-
-        // --- Check Eject Privilege (Err: WHO)
-
-        let Ok(eject_service_id) = vm.read_reg_as_service_id(7) else {
+        let Ok(ejected_service) = vm.read_reg_as_service_id(7) else {
             continue_who!(gas)
         };
-        if eject_service_id == x.accumulate_host {
+        let Some(effective_supervisor) = accounts_sandbox
+            .effective_supervisor(state_provider.clone(), ejected_service)
+            .await?
+        else {
             continue_who!(gas)
-        }
+        };
 
-        let Some(eject_account_metadata) = x
-            .partial_state
-            .accounts_sandbox
-            .get_account_metadata(state_provider.clone(), eject_service_id)
+        // --- Check Privilege and Ejectability (Err: HUH)
+
+        let ejected_metadata = accounts_sandbox
+            .get_account_metadata(state_provider.clone(), ejected_service)
             .await?
             .cloned()
-        else {
-            continue_who!(gas)
-        };
-
-        let mut accumulate_host_encoded_32 = x.accumulate_host.encode_fixed(4)?;
-        accumulate_host_encoded_32.resize(32, 0);
-        let accumulate_host_as_hash = Hash32::decode(&mut accumulate_host_encoded_32.as_slice())?;
-        if eject_account_metadata.code_hash != accumulate_host_as_hash {
-            continue_who!(gas)
-        }
-
-        // --- Check Eject Account Storage (Err: HUH)
-
-        // A request key holds a length of at most `MAX_PREIMAGE_LENGTH`, so a longer `l` gives `HUH`.
-        // Such an `l` would also make the lookups state key collide with a preimages or storage key.
-        let preimage_size_u64 = 81.max(eject_account_metadata.octets_footprint) - 81;
-        let Some(preimage_size) = u32::try_from(preimage_size_u64)
-            .ok()
-            .filter(|&length| length <= MAX_PREIMAGE_LENGTH)
-        else {
-            continue_huh!(gas)
-        };
-        if eject_account_metadata.items_footprint != 2 {
-            continue_huh!(gas)
-        }
-        let lookups_key = (preimage_hash, preimage_size);
-
-        let Some(entry) = x
-            .partial_state
-            .accounts_sandbox
-            .get_account_lookups_entry(state_provider.clone(), eject_service_id, &lookups_key)
-            .await?
-        else {
-            continue_huh!(gas)
-        };
-
-        if entry.value.len() != 2
-            || entry.value[1].slot() + PREIMAGE_EXPIRATION_PERIOD >= curr_timeslot_index
+            .ok_or(HostCallError::AccountNotFound(ejected_service))?; // unreachable (the service exists)
+        if ejected_service == x.accumulate_host
+            || x.accumulate_host != effective_supervisor
+            || ejected_metadata.created_at == curr_timeslot_index
+            || ejected_metadata.items_footprint != 0
         {
             continue_huh!(gas)
         }
 
         // --- OK
 
-        x.add_accumulator_balance(state_provider.clone(), eject_account_metadata.balance())
+        accounts_sandbox
+            .eject_account(state_provider.clone(), ejected_service)
             .await?;
-        x.partial_state
-            .accounts_sandbox
-            .eject_account(state_provider, eject_service_id, lookups_key)
-            .await?;
+        for amount in [
+            ejected_metadata.balance,
+            ejected_metadata.supervisor_balance,
+        ] {
+            x.partial_state
+                .saturating_add_account_balance(
+                    state_provider.clone(),
+                    x.accumulate_host,
+                    AccountBalance::Regular,
+                    amount,
+                )
+                .await?;
+        }
+        x.modified_service_ids
+            .extend([ejected_service, x.accumulate_host]);
         tracing::debug!(
-            "EJECT eject_s={eject_service_id} accumulate_s={}",
+            "EJECT eject_s={ejected_service} accumulate_s={}",
             x.accumulate_host
         );
         continue_ok!(gas)

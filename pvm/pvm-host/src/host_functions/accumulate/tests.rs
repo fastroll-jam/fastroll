@@ -15,7 +15,7 @@ use fr_common::{
     utils::tracing::setup_tracing, AuthHash, Balance, ByteArray, ByteEncodable, CodeHash,
     CoreIndex, Hash32, Octets, ServiceId, SignedGas, TimeslotIndex, UnsignedGas, AUTH_QUEUE_SIZE,
     CORE_COUNT, HASH_SIZE, MAX_PREIMAGE_LENGTH, MAX_VALIDATOR_COUNT, MIN_BALANCE_PER_ITEM,
-    MIN_BASIC_BALANCE, MIN_PUBLIC_SERVICE_ID, PREIMAGE_EXPIRATION_PERIOD, TRANSFER_MEMO_SIZE,
+    MIN_BASIC_BALANCE, MIN_PUBLIC_SERVICE_ID, TRANSFER_MEMO_SIZE,
 };
 use fr_crypto::{
     hash,
@@ -2918,563 +2918,214 @@ mod transfer_tests {
 mod eject_tests {
     use super::*;
 
+    const ACCUMULATE_HOST: ServiceId = 1;
+    const CURR_TIMESLOT_INDEX: TimeslotIndex = 10;
+
     struct EjectTestFixture {
-        accumulate_host: ServiceId,
-        accumulate_host_balance: Balance,
-        eject_service: ServiceId,
-        eject_service_balance: Balance,
-        eject_service_code_hash: CodeHash,
-        hash_offset: MemAddress,
-        last_preimage_hash: Hash32,
-        last_preimage_size: u32,
-        eject_service_octets_footprint: u64,
-        eject_service_items_footprint: u32,
-        curr_timeslot_index: TimeslotIndex,
-        mem_readable_range: Range<MemAddress>,
+        ejected_service_reg: RegValue,
+        ejected_service: ServiceId,
+        ejected_account: AccountMetadata,
     }
 
     impl Default for EjectTestFixture {
         fn default() -> Self {
-            let accumulate_host = 1;
-            let hash_offset = (INIT_ZONE_SIZE + PAGE_SIZE) as MemAddress;
-            let mem_readable_range = hash_offset..hash_offset + HASH_SIZE as MemAddress;
-            let eject_service_octets_footprint = 200u64;
-            let curr_timeslot_index = 20_000;
-            let mut accumulate_host_encoded_32 = accumulate_host.encode_fixed(4).unwrap();
-            accumulate_host_encoded_32.resize(32, 0);
             Self {
-                accumulate_host,
-                accumulate_host_balance: 100,
-                eject_service: 2,
-                eject_service_balance: 150,
-                eject_service_code_hash: CodeHash::from_slice(
-                    accumulate_host_encoded_32.as_slice(),
-                )
-                .unwrap(),
-                hash_offset,
-                last_preimage_hash: Hash32::from_hex("0x123").unwrap(),
-                last_preimage_size: 81.max(eject_service_octets_footprint as u32) - 81,
-                eject_service_octets_footprint,
-                eject_service_items_footprint: 2,
-                curr_timeslot_index,
-                mem_readable_range,
+                ejected_service_reg: 2,
+                ejected_service: 2,
+                ejected_account: AccountMetadata {
+                    supervisor_service_id: ACCUMULATE_HOST,
+                    balance: 150,
+                    supervisor_balance: 60,
+                    created_at: CURR_TIMESLOT_INDEX - 1,
+                    ..Default::default()
+                },
             }
         }
     }
 
     impl EjectTestFixture {
-        fn prepare_vm_builder(&self) -> Result<VMStateBuilder, Box<dyn Error>> {
-            VMStateBuilder::builder()
-                .with_pc(0)
-                .with_gas_counter(100_000)
-                .with_reg(7, self.eject_service)
-                .with_reg(8, self.hash_offset)
-                .with_mem_data(self.hash_offset, self.last_preimage_hash.as_slice())
+        /// Fixture with a change to the account of the ejected service, which is ejectable otherwise.
+        fn with_ejected_account(change: impl FnOnce(&mut AccountMetadata)) -> Self {
+            let mut fixture = Self::default();
+            change(&mut fixture.ejected_account);
+            fixture
         }
 
         fn prepare_state_provider(&self) -> MockStateManager {
             MockStateManager::builder()
-                .with_empty_account(self.accumulate_host)
-                .with_balance(self.accumulate_host, self.accumulate_host_balance)
                 .with_account(
-                    self.eject_service,
+                    ACCUMULATE_HOST,
                     AccountMetadata {
-                        balance: self.eject_service_balance,
-                        code_hash: self.eject_service_code_hash.clone(),
-                        items_footprint: self.eject_service_items_footprint,
-                        octets_footprint: self.eject_service_octets_footprint,
+                        balance: 100,
+                        supervisor_balance: 7,
                         ..Default::default()
                     },
                 )
-                .with_lookups_entry(
-                    self.eject_service,
-                    (self.last_preimage_hash.clone(), self.last_preimage_size),
-                    AccountLookupsEntry {
-                        value: AccountLookupsEntryTimeslots::try_from(vec![
-                            Timeslot::new(
-                                self.curr_timeslot_index - PREIMAGE_EXPIRATION_PERIOD - 2,
-                            ),
-                            Timeslot::new(
-                                self.curr_timeslot_index - PREIMAGE_EXPIRATION_PERIOD - 1,
-                            ),
-                        ])
-                        .unwrap(),
-                    },
-                )
+                .with_account(self.ejected_service, self.ejected_account.clone())
         }
 
-        fn prepare_state_provider_preimage_not_forgotten(&self) -> MockStateManager {
-            MockStateManager::builder()
-                .with_empty_account(self.accumulate_host)
-                .with_balance(self.accumulate_host, self.accumulate_host_balance)
-                .with_account(
-                    self.eject_service,
-                    AccountMetadata {
-                        balance: self.eject_service_balance,
-                        code_hash: self.eject_service_code_hash.clone(),
-                        items_footprint: self.eject_service_items_footprint,
-                        octets_footprint: self.eject_service_octets_footprint,
-                        ..Default::default()
-                    },
-                )
-                .with_lookups_entry(
-                    self.eject_service,
-                    (self.last_preimage_hash.clone(), self.last_preimage_size),
-                    AccountLookupsEntry {
-                        value: AccountLookupsEntryTimeslots::try_from(vec![Timeslot::new(
-                            self.curr_timeslot_index - PREIMAGE_EXPIRATION_PERIOD - 2,
-                        )])
-                        .unwrap(),
-                    },
-                )
-        }
-
-        fn prepare_state_provider_preimage_not_expired(&self) -> MockStateManager {
-            MockStateManager::builder()
-                .with_empty_account(self.accumulate_host)
-                .with_balance(self.accumulate_host, self.accumulate_host_balance)
-                .with_account(
-                    self.eject_service,
-                    AccountMetadata {
-                        balance: self.eject_service_balance,
-                        code_hash: self.eject_service_code_hash.clone(),
-                        items_footprint: self.eject_service_items_footprint,
-                        octets_footprint: self.eject_service_octets_footprint,
-                        ..Default::default()
-                    },
-                )
-                .with_lookups_entry(
-                    self.eject_service,
-                    (self.last_preimage_hash.clone(), self.last_preimage_size),
-                    AccountLookupsEntry {
-                        value: AccountLookupsEntryTimeslots::try_from(vec![
-                            Timeslot::new(
-                                self.curr_timeslot_index - PREIMAGE_EXPIRATION_PERIOD - 2,
-                            ),
-                            Timeslot::new(self.curr_timeslot_index - PREIMAGE_EXPIRATION_PERIOD),
-                        ])
-                        .unwrap(),
-                    },
-                )
-        }
-
-        async fn prepare_invocation_context(
+        async fn eject(
             &self,
             state_provider: Arc<MockStateManager>,
-        ) -> Result<InvocationContext<MockStateManager>, Box<dyn Error>> {
-            Ok(
-                InvocationContextBuilder::accumulate_context_builder_default(
-                    state_provider,
-                    self.accumulate_host,
-                )
-                .await?
-                .build(),
-            )
-        }
-
-        fn host_call_result_successful() -> HostCallResult {
-            HostCallResult {
-                exit_reason: ExitReason::Continue,
-                vm_change: HostCallVMStateChange {
-                    gas_charge: EJECT_GAS,
-                    r7_write: Some(HostCallReturnCode::OK as RegValue),
-                    r8_write: None,
-                    memory_write: None,
-                    writable_pages: None,
-                },
-            }
-        }
-
-        fn host_call_result_panic() -> HostCallResult {
-            HostCallResult {
-                exit_reason: ExitReason::Panic,
-                vm_change: HostCallVMStateChange {
-                    gas_charge: EJECT_GAS,
-                    r7_write: None,
-                    r8_write: None,
-                    memory_write: None,
-                    writable_pages: None,
-                },
-            }
-        }
-
-        fn host_call_result_who() -> HostCallResult {
-            HostCallResult {
-                exit_reason: ExitReason::Continue,
-                vm_change: HostCallVMStateChange {
-                    gas_charge: EJECT_GAS,
-                    r7_write: Some(HostCallReturnCode::WHO as RegValue),
-                    r8_write: None,
-                    memory_write: None,
-                    writable_pages: None,
-                },
-            }
-        }
-
-        fn host_call_result_huh() -> HostCallResult {
-            HostCallResult {
-                exit_reason: ExitReason::Continue,
-                vm_change: HostCallVMStateChange {
-                    gas_charge: EJECT_GAS,
-                    r7_write: Some(HostCallReturnCode::HUH as RegValue),
-                    r8_write: None,
-                    memory_write: None,
-                    writable_pages: None,
-                },
-            }
-        }
-
-        async fn assert_partial_state_unchanged(
-            fixture: &EjectTestFixture,
             context: &mut InvocationContext<MockStateManager>,
-            state_provider: Arc<MockStateManager>,
-        ) -> Result<(), Box<dyn Error>> {
-            let x = context.get_mut_accumulate_x().unwrap();
+        ) -> Result<HostCallResult, Box<dyn Error>> {
+            let vm = VMStateBuilder::builder()
+                .with_pc(0)
+                .with_gas_counter(100_000)
+                .with_reg(7, self.ejected_service_reg)
+                .build();
+            Ok(AccumulateHostFunction::<MockStateManager>::host_eject(
+                &vm,
+                state_provider,
+                context,
+                CURR_TIMESLOT_INDEX,
+            )
+            .await?)
+        }
 
-            // accumulate host balance remains unchanged
-            let accumulate_host_balance_updated = x
-                .partial_state
-                .accounts_sandbox
-                .get_account_metadata(state_provider.clone(), fixture.accumulate_host)
-                .await?
-                .expect("Accumulate host must exist in the partial state")
-                .balance;
+        /// Asserts that `eject` gives `return_code` and changes nothing.
+        async fn assert_rejected(
+            &self,
+            return_code: HostCallReturnCode,
+        ) -> Result<(), Box<dyn Error>> {
+            let state_provider = Arc::new(self.prepare_state_provider());
+            let mut context = prepare_invocation_context(state_provider.clone()).await?;
+
+            let res = self.eject(state_provider, &mut context).await?;
+
             assert_eq!(
-                accumulate_host_balance_updated,
-                fixture.accumulate_host_balance
+                res,
+                HostCallResult::continue_with_return_code_and_gas(return_code, EJECT_GAS)
             );
+            assert_modified_services(&context, &[]);
+            for service_id in [ACCUMULATE_HOST, self.ejected_service] {
+                assert_account_sandbox_clean(&context, service_id);
+            }
             Ok(())
         }
+    }
+
+    async fn prepare_invocation_context(
+        state_provider: Arc<MockStateManager>,
+    ) -> Result<InvocationContext<MockStateManager>, Box<dyn Error>> {
+        Ok(
+            InvocationContextBuilder::accumulate_context_builder_default(
+                state_provider,
+                ACCUMULATE_HOST,
+            )
+            .await?
+            .build(),
+        )
+    }
+
+    /// Returns the regular and supervisor balances of the accumulate host.
+    async fn accumulate_host_balances(
+        state_provider: Arc<MockStateManager>,
+        context: &mut InvocationContext<MockStateManager>,
+    ) -> Result<(Balance, Balance), Box<dyn Error>> {
+        let x = context.get_mut_accumulate_x().unwrap();
+        let metadata = x.get_accumulator_metadata(state_provider).await?;
+        Ok((metadata.balance, metadata.supervisor_balance))
     }
 
     #[tokio::test]
     async fn test_eject_successful() -> Result<(), Box<dyn Error>> {
         setup_tracing();
         let fixture = EjectTestFixture::default();
-        let vm = fixture
-            .prepare_vm_builder()?
-            .with_mem_readable_range(fixture.mem_readable_range.clone())?
-            .build();
         let state_provider = Arc::new(fixture.prepare_state_provider());
-        let mut context = fixture
-            .prepare_invocation_context(state_provider.clone())
-            .await?;
+        let mut context = prepare_invocation_context(state_provider.clone()).await?;
 
-        // Check host-call result
-        let res = AccumulateHostFunction::<MockStateManager>::host_eject(
-            &vm,
-            state_provider.clone(),
-            &mut context,
-            fixture.curr_timeslot_index,
-        )
-        .await?;
-        assert_eq!(res, EjectTestFixture::host_call_result_successful());
+        let res = fixture.eject(state_provider.clone(), &mut context).await?;
+        assert_eq!(
+            res,
+            HostCallResult::continue_with_return_code_and_gas(HostCallReturnCode::OK, EJECT_GAS)
+        );
 
-        // Check partial state after host-call
+        // Both balances of the ejected service are paid out to the regular balance
+        assert_eq!(
+            accumulate_host_balances(state_provider.clone(), &mut context).await?,
+            (100 + 150 + 60, 7)
+        );
+        assert_modified_services(&context, &[fixture.ejected_service, ACCUMULATE_HOST]);
         let x = context.get_mut_accumulate_x().unwrap();
-
-        // accumulate host balance added by the eject service balance
-        let accumulate_host_balance_updated = x
+        let ejected_sandbox = x
             .partial_state
             .accounts_sandbox
-            .get_account_metadata(state_provider.clone(), fixture.accumulate_host)
+            .get_account_sandbox(state_provider.clone(), fixture.ejected_service)
             .await?
-            .expect("Accumulate host must exist in the partial state")
-            .balance;
+            .expect("The removal must be kept in the partial state");
+        assert!(ejected_sandbox.is_ejected().await);
+
+        // The ejected service no longer exists
+        let res = fixture.eject(state_provider, &mut context).await?;
         assert_eq!(
-            accumulate_host_balance_updated,
-            fixture.accumulate_host_balance + fixture.eject_service_balance
-        );
-
-        // eject service account removed from the partial state
-        assert!(
-            !x.partial_state
-                .accounts_sandbox
-                .account_exists_anywhere(state_provider.clone(), fixture.eject_service)
-                .await?
-                || x.partial_state
-                    .accounts_sandbox
-                    .get_account_sandbox(state_provider, fixture.eject_service)
-                    .await?
-                    .unwrap()
-                    .metadata
-                    .status()
-                    == &SandboxEntryStatus::Removed
+            res,
+            HostCallResult::continue_with_return_code_and_gas(HostCallReturnCode::WHO, EJECT_GAS)
         );
         Ok(())
     }
 
     #[tokio::test]
-    async fn test_eject_mem_not_readable() -> Result<(), Box<dyn Error>> {
+    async fn test_eject_payout_saturates() -> Result<(), Box<dyn Error>> {
         setup_tracing();
-        let fixture = EjectTestFixture::default();
-        let vm = fixture.prepare_vm_builder()?.build();
-        let state_provider = Arc::new(fixture.prepare_state_provider());
-        let mut context = fixture
-            .prepare_invocation_context(state_provider.clone())
-            .await?;
+        for (balance, supervisor_balance) in [(Balance::MAX - 99, 0), (0, Balance::MAX - 99)] {
+            let fixture = EjectTestFixture::with_ejected_account(|account| {
+                account.balance = balance;
+                account.supervisor_balance = supervisor_balance;
+            });
+            let state_provider = Arc::new(fixture.prepare_state_provider());
+            let mut context = prepare_invocation_context(state_provider.clone()).await?;
 
-        // Check host-call result
-        let res = AccumulateHostFunction::<MockStateManager>::host_eject(
-            &vm,
-            state_provider.clone(),
-            &mut context,
-            fixture.curr_timeslot_index,
-        )
-        .await?;
-        assert_eq!(res, EjectTestFixture::host_call_result_panic());
+            fixture.eject(state_provider.clone(), &mut context).await?;
 
-        // Check partial state after host-call
-        EjectTestFixture::assert_partial_state_unchanged(&fixture, &mut context, state_provider)
-            .await?;
+            assert_eq!(
+                accumulate_host_balances(state_provider, &mut context).await?,
+                (Balance::MAX, 7)
+            );
+        }
         Ok(())
     }
 
     #[tokio::test]
-    async fn test_eject_accumulate_host() -> Result<(), Box<dyn Error>> {
+    async fn test_eject_service_not_found() -> Result<(), Box<dyn Error>> {
         setup_tracing();
-        let mut fixture = EjectTestFixture::default();
-        let state_provider = Arc::new(fixture.prepare_state_provider());
-        // attempt to eject accumulate host
-        fixture.eject_service = fixture.accumulate_host;
-        let vm = fixture
-            .prepare_vm_builder()?
-            .with_mem_readable_range(fixture.mem_readable_range.clone())?
-            .build();
-        let mut context = fixture
-            .prepare_invocation_context(state_provider.clone())
+        // No service has the id 3, and a value of `2^32` or more names no service.
+        // Unlike in the other host calls, `2^64 - 1` does not name the accumulate host either.
+        for ejected_service_reg in [3, (1 << 32) + 2, RegValue::MAX] {
+            EjectTestFixture {
+                ejected_service_reg,
+                ..Default::default()
+            }
+            .assert_rejected(HostCallReturnCode::WHO)
             .await?;
-
-        // Check host-call result
-        let res = AccumulateHostFunction::<MockStateManager>::host_eject(
-            &vm,
-            state_provider.clone(),
-            &mut context,
-            fixture.curr_timeslot_index,
-        )
-        .await?;
-        assert_eq!(res, EjectTestFixture::host_call_result_who());
-
-        // Check partial state after host-call
-        EjectTestFixture::assert_partial_state_unchanged(&fixture, &mut context, state_provider)
-            .await?;
+        }
         Ok(())
     }
 
     #[tokio::test]
-    async fn test_eject_account_not_found() -> Result<(), Box<dyn Error>> {
+    async fn test_eject_not_allowed_returns_huh() -> Result<(), Box<dyn Error>> {
         setup_tracing();
-        let mut fixture = EjectTestFixture::default();
-        let state_provider = Arc::new(fixture.prepare_state_provider());
-        // attempt to eject an account that doesn't exists (not initialized in the state provider)
-        fixture.eject_service = ServiceId::MAX;
-        let vm = fixture
-            .prepare_vm_builder()?
-            .with_mem_readable_range(fixture.mem_readable_range.clone())?
-            .build();
-        let mut context = fixture
-            .prepare_invocation_context(state_provider.clone())
-            .await?;
-
-        // Check host-call result
-        let res = AccumulateHostFunction::<MockStateManager>::host_eject(
-            &vm,
-            state_provider.clone(),
-            &mut context,
-            fixture.curr_timeslot_index,
-        )
-        .await?;
-        assert_eq!(res, EjectTestFixture::host_call_result_who());
-
-        // Check partial state after host-call
-        EjectTestFixture::assert_partial_state_unchanged(&fixture, &mut context, state_provider)
-            .await?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_eject_code_hash_not_set() -> Result<(), Box<dyn Error>> {
-        setup_tracing();
-        let fixture = EjectTestFixture {
-            eject_service_code_hash: CodeHash::from_hex("0x123").unwrap(),
-            ..Default::default()
-        };
-        let vm = fixture
-            .prepare_vm_builder()?
-            .with_mem_readable_range(fixture.mem_readable_range.clone())?
-            .build();
-        let state_provider = Arc::new(fixture.prepare_state_provider());
-        let mut context = fixture
-            .prepare_invocation_context(state_provider.clone())
-            .await?;
-
-        // Check host-call result
-        let res = AccumulateHostFunction::<MockStateManager>::host_eject(
-            &vm,
-            state_provider.clone(),
-            &mut context,
-            fixture.curr_timeslot_index,
-        )
-        .await?;
-        assert_eq!(res, EjectTestFixture::host_call_result_who());
-
-        // Check partial state after host-call
-        EjectTestFixture::assert_partial_state_unchanged(&fixture, &mut context, state_provider)
-            .await?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_eject_invalid_items_footprint() -> Result<(), Box<dyn Error>> {
-        setup_tracing();
-        let fixture = EjectTestFixture {
-            eject_service_items_footprint: 3,
-            ..Default::default()
-        };
-        let vm = fixture
-            .prepare_vm_builder()?
-            .with_mem_readable_range(fixture.mem_readable_range.clone())?
-            .build();
-        let state_provider = Arc::new(fixture.prepare_state_provider());
-        let mut context = fixture
-            .prepare_invocation_context(state_provider.clone())
-            .await?;
-
-        // Check host-call result
-        let res = AccumulateHostFunction::<MockStateManager>::host_eject(
-            &vm,
-            state_provider.clone(),
-            &mut context,
-            fixture.curr_timeslot_index,
-        )
-        .await?;
-        assert_eq!(res, EjectTestFixture::host_call_result_huh());
-
-        // Check partial state after host-call
-        EjectTestFixture::assert_partial_state_unchanged(&fixture, &mut context, state_provider)
-            .await?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_eject_preimage_length_out_of_range_returns_huh() -> Result<(), Box<dyn Error>> {
-        setup_tracing();
-        // The octets footprint implies a request of length `2^32 − 2`, whose lookups entry exists
-        let fixture = EjectTestFixture {
-            last_preimage_size: MAX_PREIMAGE_LENGTH + 1,
-            eject_service_octets_footprint: 81 + MAX_PREIMAGE_LENGTH as u64 + 1,
-            ..Default::default()
-        };
-        let vm = fixture
-            .prepare_vm_builder()?
-            .with_mem_readable_range(fixture.mem_readable_range.clone())?
-            .build();
-        let state_provider = Arc::new(fixture.prepare_state_provider());
-        let mut context = fixture
-            .prepare_invocation_context(state_provider.clone())
-            .await?;
-
-        // Check host-call result
-        let res = AccumulateHostFunction::<MockStateManager>::host_eject(
-            &vm,
-            state_provider.clone(),
-            &mut context,
-            fixture.curr_timeslot_index,
-        )
-        .await?;
-        assert_eq!(res, EjectTestFixture::host_call_result_huh());
-
-        // Check partial state after host-call
-        EjectTestFixture::assert_partial_state_unchanged(&fixture, &mut context, state_provider)
-            .await?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_eject_lookups_key_not_found() -> Result<(), Box<dyn Error>> {
-        setup_tracing();
-        let mut fixture = EjectTestFixture::default();
-        let state_provider = Arc::new(fixture.prepare_state_provider());
-        fixture.last_preimage_hash = Hash32::from_hex("0x999").unwrap(); // Making lookups key invalid
-        let vm = fixture
-            .prepare_vm_builder()?
-            .with_mem_readable_range(fixture.mem_readable_range.clone())?
-            .build();
-        let mut context = fixture
-            .prepare_invocation_context(state_provider.clone())
-            .await?;
-
-        // Check host-call result
-        let res = AccumulateHostFunction::<MockStateManager>::host_eject(
-            &vm,
-            state_provider.clone(),
-            &mut context,
-            fixture.curr_timeslot_index,
-        )
-        .await?;
-        assert_eq!(res, EjectTestFixture::host_call_result_huh());
-
-        // Check partial state after host-call
-        EjectTestFixture::assert_partial_state_unchanged(&fixture, &mut context, state_provider)
-            .await?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_eject_preimage_not_forgotten() -> Result<(), Box<dyn Error>> {
-        setup_tracing();
-        let fixture = EjectTestFixture::default();
-        let vm = fixture
-            .prepare_vm_builder()?
-            .with_mem_readable_range(fixture.mem_readable_range.clone())?
-            .build();
-        let state_provider = Arc::new(fixture.prepare_state_provider_preimage_not_forgotten());
-        let mut context = fixture
-            .prepare_invocation_context(state_provider.clone())
-            .await?;
-
-        // Check host-call result
-        let res = AccumulateHostFunction::<MockStateManager>::host_eject(
-            &vm,
-            state_provider.clone(),
-            &mut context,
-            fixture.curr_timeslot_index,
-        )
-        .await?;
-        assert_eq!(res, EjectTestFixture::host_call_result_huh());
-
-        // Check partial state after host-call
-        EjectTestFixture::assert_partial_state_unchanged(&fixture, &mut context, state_provider)
-            .await?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_eject_preimage_not_expired() -> Result<(), Box<dyn Error>> {
-        setup_tracing();
-        let fixture = EjectTestFixture::default();
-        let vm = fixture
-            .prepare_vm_builder()?
-            .with_mem_readable_range(fixture.mem_readable_range.clone())?
-            .build();
-        let state_provider = Arc::new(fixture.prepare_state_provider_preimage_not_expired());
-        let mut context = fixture
-            .prepare_invocation_context(state_provider.clone())
-            .await?;
-
-        // Check host-call result
-        let res = AccumulateHostFunction::<MockStateManager>::host_eject(
-            &vm,
-            state_provider.clone(),
-            &mut context,
-            fixture.curr_timeslot_index,
-        )
-        .await?;
-        assert_eq!(res, EjectTestFixture::host_call_result_huh());
-
-        // Check partial state after host-call
-        EjectTestFixture::assert_partial_state_unchanged(&fixture, &mut context, state_provider)
-            .await?;
+        for fixture in [
+            // The ejected service is its own supervisor
+            EjectTestFixture::with_ejected_account(|account| account.supervisor_service_id = 2),
+            // The ejected service is created in this block
+            EjectTestFixture::with_ejected_account(|account| {
+                account.created_at = CURR_TIMESLOT_INDEX
+            }),
+            // The ejected service holds an item
+            EjectTestFixture::with_ejected_account(|account| account.items_footprint = 1),
+            // The accumulate host is its own supervisor
+            EjectTestFixture {
+                ejected_service_reg: ACCUMULATE_HOST.into(),
+                ejected_service: ACCUMULATE_HOST,
+                ejected_account: AccountMetadata {
+                    supervisor_service_id: ACCUMULATE_HOST,
+                    ..Default::default()
+                },
+            },
+        ] {
+            fixture.assert_rejected(HostCallReturnCode::HUH).await?;
+        }
         Ok(())
     }
 }

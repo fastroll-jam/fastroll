@@ -1046,11 +1046,13 @@ impl<S: HostStateProvider> AccountsSandboxMap<S> {
         Ok(true)
     }
 
+    /// Removes an account without items (`i = 0`) from the partial state.
+    /// Such an account has no storage entry and no preimage request, and so no preimage either, since every preimage has a request.
+    /// Its items need no removal. They could not be enumerated here anyway.
     pub async fn eject_account(
         &mut self,
         state_provider: Arc<S>,
         service_id: ServiceId,
-        one_last_lookups_key: LookupsKey,
     ) -> Result<(), PartialStateError> {
         // Lookup the account metadata entry from both the sandbox and the global state.
         //
@@ -1080,20 +1082,6 @@ impl<S: HostStateProvider> AccountsSandboxMap<S> {
             self.remove(&service_id);
             return Ok(());
         };
-
-        // Remove the last lookups and preimage entries for the account.
-        // Since the `EJECT` host function requires that all storage entries associated with the
-        // ejecting account must be removed except for the last lookup entry, removing
-        // these two entries is sufficient.
-        // There's no need to iterate through all storage items (actually impossible to do so).
-        self.remove_account_preimages_entry(
-            state_provider.clone(),
-            service_id,
-            one_last_lookups_key.0.clone(),
-        )
-        .await?;
-        self.remove_account_lookups_entry(state_provider.clone(), service_id, one_last_lookups_key)
-            .await?;
 
         // Entry with the key already exists in the global state
         let entry = SandboxEntryVersioned::new_removed(clean);
@@ -1437,28 +1425,9 @@ impl<S: HostStateProvider> AccumulatePartialState<S> {
         .await
     }
 
-    pub async fn add_account_balance(
-        &mut self,
-        state_provider: Arc<S>,
-        service_id: ServiceId,
-        amount: Balance,
-    ) -> Result<(), PartialStateError> {
-        self.update_account_balance(
-            state_provider,
-            service_id,
-            AccountBalance::Regular,
-            |balance| {
-                balance
-                    .checked_add(amount)
-                    .ok_or(PartialStateError::AccountBalanceOverflow(service_id))
-            },
-        )
-        .await
-    }
-
     /// Adds `amount` to the `account_balance` of `service_id`, capping it at `2^64-1` instead of failing.
     ///
-    /// Note: GP gives no balance when a credit takes it above `2^64-1`, e.g. the deferred transfers received in one accumulation.
+    /// Note: GP gives no balance when a credit takes it above `2^64-1`, e.g. the deferred transfers received in one accumulation, or the payout of an ejected service.
     pub async fn saturating_add_account_balance(
         &mut self,
         state_provider: Arc<S>,
@@ -1755,33 +1724,6 @@ mod tests {
                 .map(|metadata| (metadata.balance, metadata.supervisor_balance));
             assert_eq!(balances, Some(expected_balances));
         }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_add_account_balance_overflow() -> Result<(), Box<dyn Error>> {
-        let service_id = 1;
-        let state_provider = Arc::new(
-            MockStateManager::builder()
-                .with_empty_account(service_id)
-                .with_balance(service_id, Balance::MAX - 10),
-        );
-        let mut partial_state = AccumulatePartialState::default();
-
-        let result = partial_state
-            .add_account_balance(state_provider.clone(), service_id, 20)
-            .await;
-
-        assert!(matches!(
-            result,
-            Err(PartialStateError::AccountBalanceOverflow(id)) if id == service_id
-        ));
-        let balance = partial_state
-            .accounts_sandbox
-            .get_account_metadata(state_provider, service_id)
-            .await?
-            .map(|metadata| metadata.balance);
-        assert_eq!(balance, Some(Balance::MAX - 10));
         Ok(())
     }
 }
