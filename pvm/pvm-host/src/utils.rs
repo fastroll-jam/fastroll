@@ -134,13 +134,11 @@ macro_rules! continue_with_vm_change {
 
 #[macro_export]
 macro_rules! continue_with_code {
-    ($code:ident, $gas:expr) => {{
-        tracing::debug!(
-            "Hostcall result: {:?}",
-            $crate::host_functions::HostCallReturnCode::$code
-        );
+    ($code:expr, $gas:expr) => {{
+        let return_code: $crate::host_functions::HostCallReturnCode = $code;
+        tracing::debug!("Hostcall result: {return_code:?}");
         return Ok(HostCallResult::continue_with_return_code_and_gas(
-            $crate::host_functions::HostCallReturnCode::$code,
+            return_code,
             $gas,
         ));
     }};
@@ -149,70 +147,70 @@ macro_rules! continue_with_code {
 #[macro_export]
 macro_rules! continue_none {
     ($gas:expr) => {
-        $crate::continue_with_code!(NONE, $gas)
+        $crate::continue_with_code!($crate::host_functions::HostCallReturnCode::NONE, $gas)
     };
 }
 
 #[macro_export]
 macro_rules! continue_oob {
     ($gas:expr) => {
-        $crate::continue_with_code!(OOB, $gas)
+        $crate::continue_with_code!($crate::host_functions::HostCallReturnCode::OOB, $gas)
     };
 }
 
 #[macro_export]
 macro_rules! continue_who {
     ($gas:expr) => {
-        $crate::continue_with_code!(WHO, $gas)
+        $crate::continue_with_code!($crate::host_functions::HostCallReturnCode::WHO, $gas)
     };
 }
 
 #[macro_export]
 macro_rules! continue_full {
     ($gas:expr) => {
-        $crate::continue_with_code!(FULL, $gas)
+        $crate::continue_with_code!($crate::host_functions::HostCallReturnCode::FULL, $gas)
     };
 }
 
 #[macro_export]
 macro_rules! continue_core {
     ($gas:expr) => {
-        $crate::continue_with_code!(CORE, $gas)
+        $crate::continue_with_code!($crate::host_functions::HostCallReturnCode::CORE, $gas)
     };
 }
 
 #[macro_export]
 macro_rules! continue_cash {
     ($gas:expr) => {
-        $crate::continue_with_code!(CASH, $gas)
+        $crate::continue_with_code!($crate::host_functions::HostCallReturnCode::CASH, $gas)
     };
 }
 
 #[macro_export]
 macro_rules! continue_low {
     ($gas:expr) => {
-        $crate::continue_with_code!(LOW, $gas)
+        $crate::continue_with_code!($crate::host_functions::HostCallReturnCode::LOW, $gas)
     };
 }
 
 #[macro_export]
 macro_rules! continue_what {
     ($gas:expr) => {
-        $crate::continue_with_code!(WHAT, $gas)
+        $crate::continue_with_code!($crate::host_functions::HostCallReturnCode::WHAT, $gas)
     };
 }
 
 #[macro_export]
 macro_rules! continue_huh {
     ($gas:expr) => {
-        $crate::continue_with_code!(HUH, $gas)
+        $crate::continue_with_code!($crate::host_functions::HostCallReturnCode::HUH, $gas)
     };
 }
 
 #[macro_export]
 macro_rules! continue_ok {
     ($gas:expr) => {
-        $crate::continue_with_code!(OK, $gas)
+        $crate::continue_with_code!($crate::host_functions::HostCallReturnCode::OK, $gas)
     };
 }
 

@@ -5,8 +5,8 @@ use crate::{
     context::InvocationContext,
     error::HostCallError,
     host_functions::{
-        host_function_gas_costs::*, read_reg_as_service_id_or_caller, HostCallResult,
-        HostCallReturnCode,
+        host_function_gas_costs::*, read_reg_as_service_id_or_caller, resolve_service_to_mutate,
+        HostCallResult, HostCallReturnCode,
     },
     macros::*,
 };
@@ -456,7 +456,6 @@ impl<S: HostStateProvider> GeneralHostFunction<S> {
             ));
         check_out_of_gas!(vm.gas_counter, gas);
         let x = get_mut_accumulate_x!(context);
-        let accounts_sandbox = &mut x.partial_state.accounts_sandbox;
 
         // --- Read from Memory (Err: Panic)
 
@@ -467,26 +466,16 @@ impl<S: HostStateProvider> GeneralHostFunction<S> {
             host_call_panic!(gas)
         };
 
-        // --- Check Service (Err: WHO)
+        // --- Check Service and Privilege (Err: WHO & HUH)
 
-        let Some(service_id) = read_reg_as_service_id_or_caller(vm, 7, x.accumulate_host) else {
-            continue_who!(gas)
+        let service_id = match resolve_service_to_mutate(vm, 7, x, state_provider.clone()).await? {
+            Ok(service_id) => service_id,
+            Err(return_code) => continue_with_code!(return_code, gas),
         };
-        let Some(effective_supervisor) = accounts_sandbox
-            .effective_supervisor(state_provider.clone(), service_id)
-            .await?
-        else {
-            continue_who!(gas)
-        };
-
-        // --- Check Privilege (Err: HUH)
-
-        if ![service_id, effective_supervisor].contains(&x.accumulate_host) {
-            continue_huh!(gas)
-        }
 
         // --- Check Balance (Err: FULL)
 
+        let accounts_sandbox = &mut x.partial_state.accounts_sandbox;
         let value_size = storage_value.len();
         let prev_storage_entry = accounts_sandbox
             .get_account_storage_entry(state_provider.clone(), service_id, &storage_key)

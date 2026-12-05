@@ -6,8 +6,8 @@ use crate::{
     error::HostCallError,
     get_accumulate_x, get_mut_accumulate_y,
     host_functions::{
-        host_function_gas_costs::*, read_reg_as_service_id_or_caller, HostCallResult,
-        HostCallReturnCode,
+        host_function_gas_costs::*, read_reg_as_service_id_or_caller, resolve_service_to_mutate,
+        HostCallResult, HostCallReturnCode,
     },
     macros::*,
 };
@@ -494,8 +494,8 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
         continue_with_vm_change!(gas: gas,r7: new_service_id)
     }
 
-    /// Upgrades three metadata fields of the accumulating service account:
-    /// code hash and gas limits for accumulate & on-transfer.
+    /// Upgrades three metadata fields of the specified service account, the code hash and the gas limits for accumulate & on-transfer.
+    /// Only the service itself and its effective supervisor may upgrade it.
     pub async fn host_upgrade(
         vm: &VMState,
         state_provider: Arc<S>,
@@ -508,7 +508,7 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
 
         // --- Read from Memory (Err: Panic)
 
-        let Ok(offset) = vm.read_reg_as_mem_address(7) else {
+        let Ok(offset) = vm.read_reg_as_mem_address(8) else {
             host_call_panic!(gas)
         };
         if !vm.memory.is_address_range_readable(offset, HASH_SIZE) {
@@ -518,17 +518,30 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
             host_call_panic!(gas)
         };
 
+        // --- Check Service and Privilege (Err: WHO & HUH)
+
+        let service_id = match resolve_service_to_mutate(vm, 7, x, state_provider.clone()).await? {
+            Ok(service_id) => service_id,
+            Err(return_code) => continue_with_code!(return_code, gas),
+        };
+
         // --- OK
 
-        let gas_limit_g = vm.read_reg(8);
-        let gas_limit_m = vm.read_reg(9);
+        let gas_limit_g = vm.read_reg(9);
+        let gas_limit_m = vm.read_reg(10);
         let code_hash = Hash32::decode(&mut code_hash_octets.as_slice())?;
 
-        x.update_accumulator_metadata(state_provider, code_hash.clone(), gas_limit_g, gas_limit_m)
-            .await?;
+        x.upgrade_account(
+            state_provider,
+            service_id,
+            code_hash.clone(),
+            gas_limit_g,
+            gas_limit_m,
+        )
+        .await?;
+        x.modified_service_ids.insert(service_id);
         tracing::debug!(
-            "UPGRADE s={} code_hash={code_hash} g={gas_limit_g} m={gas_limit_m}",
-            x.accumulate_host
+            "UPGRADE s={service_id} code_hash={code_hash} g={gas_limit_g} m={gas_limit_m}"
         );
         continue_ok!(gas)
     }
@@ -724,7 +737,7 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
         continue_ok!(gas)
     }
 
-    /// Queries the lookups storage's timeslot scopes to determine the availability of a preimage entry.
+    /// Queries the lookups storage's timeslot scopes of the specified service account to determine the availability of a preimage entry.
     pub async fn host_query(
         vm: &VMState,
         state_provider: Arc<S>,
@@ -738,13 +751,13 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
         // --- Check Preimage Length (Err: HUH)
 
         // A length of `2^32 − 2` or more gives `HUH` even when the hash is unreadable.
-        let Some(preimage_size) = read_reg_as_preimage_length(vm, 8) else {
+        let Some(preimage_size) = read_reg_as_preimage_length(vm, 9) else {
             continue_huh!(gas)
         };
 
         // --- Read from Memory (Err: Panic)
 
-        let Ok(offset) = vm.read_reg_as_mem_address(7) else {
+        let Ok(offset) = vm.read_reg_as_mem_address(8) else {
             host_call_panic!(gas)
         };
         if !vm.memory.is_address_range_readable(offset, HASH_SIZE) {
@@ -755,13 +768,27 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
         };
         let preimage_hash = Hash32::decode(&mut preimage_hash_octets.as_slice())?;
 
+        // --- Check Service (Err: WHO)
+
+        let Some(service_id) = read_reg_as_service_id_or_caller(vm, 7, x.accumulate_host) else {
+            continue_who!(gas)
+        };
+        if !x
+            .partial_state
+            .accounts_sandbox
+            .account_exists_active(state_provider.clone(), service_id)
+            .await?
+        {
+            continue_who!(gas)
+        }
+
         // --- Check Preimage Lookups Manifest Entry (Err: NONE)
 
         let lookups_key = (preimage_hash, preimage_size);
         let Some(entry) = x
             .partial_state
             .accounts_sandbox
-            .get_account_lookups_entry(state_provider, x.accumulate_host, &lookups_key)
+            .get_account_lookups_entry(state_provider, service_id, &lookups_key)
             .await?
         else {
             return continue_with_vm_change!(gas: gas, r7: HostCallReturnCode::NONE, r8: 0);
@@ -798,20 +825,17 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
             _ => panic!("Should not have more than 3 timeslot values"),
         };
         tracing::debug!(
-            "QUERY key=({}, {}) state_key={} slots={slots:?}",
+            "QUERY s={service_id} key=({}, {}) state_key={} slots={slots:?}",
             lookups_key.0,
             lookups_key.1,
-            get_account_lookups_state_key(x.accumulate_host, &lookups_key)?,
+            get_account_lookups_state_key(service_id, &lookups_key)?,
         );
         continue_with_vm_change!(gas: gas,r7: r7, r8: r8)
     }
 
-    /// Marks the accumulating account's lookup dictionary entry, which references a preimage entry
-    /// that was previously available but is currently unavailable, as available again starting
-    /// from the current timeslot.
-    ///
-    /// This is done by appending the current timeslot index to the timeslots vector of the
-    /// lookup dictionary entry. It is asserted that the previous length of the vector is 2.
+    /// Requests a preimage for the specified service account, by adding an empty lookups entry.
+    /// A request that is currently unavailable (`[x, y]`) becomes available again from the current timeslot instead, which is appended to its timeslot vector.
+    /// Only the service itself and its effective supervisor may solicit for it.
     pub async fn host_solicit(
         vm: &VMState,
         state_provider: Arc<S>,
@@ -826,13 +850,13 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
         // --- Check Preimage Length (Err: HUH)
 
         // A length of `2^32 − 2` or more gives `HUH` even when the hash is unreadable.
-        let Some(preimage_size) = read_reg_as_preimage_length(vm, 8) else {
+        let Some(preimage_size) = read_reg_as_preimage_length(vm, 9) else {
             continue_huh!(gas)
         };
 
         // --- Read from Memory (Err: Panic)
 
-        let Ok(offset) = vm.read_reg_as_mem_address(7) else {
+        let Ok(offset) = vm.read_reg_as_mem_address(8) else {
             host_call_panic!(gas)
         };
         if !vm.memory.is_address_range_readable(offset, HASH_SIZE) {
@@ -843,63 +867,67 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
         };
         let lookup_hash = Hash32::decode(&mut lookup_hash_octets.as_slice())?;
 
-        // --- Check Preimage Solicit Status & Accumulate Host Balance (Err: HUH & FULL)
+        // --- Check Service and Privilege (Err: WHO & HUH)
+
+        let service_id = match resolve_service_to_mutate(vm, 7, x, state_provider.clone()).await? {
+            Ok(service_id) => service_id,
+            Err(return_code) => continue_with_code!(return_code, gas),
+        };
+
+        // --- Check Preimage Solicit Status (Err: HUH)
 
         let lookups_key = (lookup_hash, preimage_size);
         let prev_lookups_entry = x
             .partial_state
             .accounts_sandbox
-            .get_account_lookups_entry(state_provider.clone(), x.accumulate_host, &lookups_key)
+            .get_account_lookups_entry(state_provider.clone(), service_id, &lookups_key)
             .await?;
 
         // Insert current timeslot if the entry exists and the timeslot vector length is 2.
         // If the key doesn't exist, insert a new empty Vec<Timeslot> with the key.
         // If the entry's timeslot vector length is not equal to 2, return with result constant `HUH`.
-        let (new_lookups_entry, storage_usage_delta) = match prev_lookups_entry {
-            Some(mut entry) => {
-                if entry.value.len() != 2 {
+        let new_lookups_entry = match &prev_lookups_entry {
+            Some(prev_entry) => {
+                if prev_entry.value.len() != 2 {
                     continue_huh!(gas)
                 }
                 // Add current timeslot to the timeslot vector.
+                let mut entry = prev_entry.clone();
                 let Ok(_) = entry.value.try_push(Timeslot::new(curr_timeslot_index)) else {
                     continue_huh!(gas)
                 };
-                // If the lookups entry is simply updated by adding a new timeslot, footprints remain unchanged.
-                (entry, None)
+                entry
             }
-            None => {
-                // Simulate the threshold balance change. In this case, a new lookups entry with an
-                // empty timeslot vector is added.
-                let new_lookups_entry = AccountLookupsEntry::default();
-                let new_lookups_octets_usage = Some(AccountLookupsEntryExt {
-                    preimage_length: preimage_size,
-                    entry: new_lookups_entry.clone(),
-                });
-                let lookups_usage_delta = AccountMetadata::calculate_storage_usage_delta(
-                    None,
-                    new_lookups_octets_usage.as_ref(),
-                )
-                .unwrap_or_default(); // Attempting to delete a storage entry that doesn't exist is basically a no-op
-
-                let accumulator_metadata =
-                    x.get_accumulator_metadata(state_provider.clone()).await?;
-                // A footprint out of range also gives `FULL`
-                let Some(simulated_threshold_balance) = accumulator_metadata
-                    .simulate_threshold_balance_after_mutation(None, Some(lookups_usage_delta))
-                else {
-                    continue_full!(gas)
-                };
-
-                if simulated_threshold_balance > accumulator_metadata.footprint_backing_balance() {
-                    continue_full!(gas)
-                }
-
-                (
-                    AccountLookupsEntryExt::from_entry(lookups_key.clone(), new_lookups_entry),
-                    Some(lookups_usage_delta),
-                )
-            }
+            None => AccountLookupsEntryExt::from_entry(
+                lookups_key.clone(),
+                AccountLookupsEntry::default(),
+            ),
         };
+
+        // --- Check Balance (Err: FULL)
+
+        // Footprints remain unchanged if the lookups entry is simply updated by adding a new timeslot.
+        let lookups_usage_delta = AccountMetadata::calculate_storage_usage_delta(
+            prev_lookups_entry.as_ref(),
+            Some(&new_lookups_entry),
+        )
+        .unwrap_or_default();
+        let metadata = x
+            .partial_state
+            .accounts_sandbox
+            .get_account_metadata(state_provider.clone(), service_id)
+            .await?
+            .ok_or(HostCallError::AccountNotFound(service_id))?; // unreachable (the service exists)
+
+        // A footprint out of range also gives `FULL`
+        let Some(simulated_threshold_balance) =
+            metadata.simulate_threshold_balance_after_mutation(None, Some(lookups_usage_delta))
+        else {
+            continue_full!(gas)
+        };
+        if simulated_threshold_balance > metadata.footprint_backing_balance() {
+            continue_full!(gas)
+        }
 
         // --- OK
 
@@ -908,44 +936,43 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
             .accounts_sandbox
             .insert_account_lookups_entry(
                 state_provider.clone(),
-                x.accumulate_host,
+                service_id,
                 lookups_key.clone(),
                 new_lookups_entry.clone(),
             )
             .await?;
 
-        // Update storage footprints (added a new lookups entry)
-        if let Some(lookups_delta) = storage_usage_delta {
-            x.partial_state
-                .accounts_sandbox
-                .update_account_footprints(
-                    state_provider.clone(),
-                    x.accumulate_host,
-                    AccountStorageUsageDelta {
-                        lookups_delta,
-                        ..Default::default()
-                    },
-                )
-                .await?;
-        }
+        // Update storage footprints
+        x.partial_state
+            .accounts_sandbox
+            .update_account_footprints(
+                state_provider,
+                service_id,
+                AccountStorageUsageDelta {
+                    lookups_delta: lookups_usage_delta,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        x.modified_service_ids.insert(service_id);
 
         tracing::debug!(
-            "SOLICIT s={} key=({}, {}) state_key={} post_slots={:?}",
-            x.accumulate_host,
+            "SOLICIT s={service_id} key=({}, {}) state_key={} post_slots={:?}",
             lookups_key.0,
             lookups_key.1,
-            get_account_lookups_state_key(x.accumulate_host, &lookups_key)?,
+            get_account_lookups_state_key(service_id, &lookups_key)?,
             new_lookups_entry.entry.value.as_slice()
         );
         continue_ok!(gas)
     }
 
-    /// Removes a preimage request of the accumulating account, or marks the requested preimage as unavailable by updating the timeslot vector of its lookups entry.
+    /// Removes a preimage request of the specified service account, or marks the requested preimage as unavailable by updating the timeslot vector of its lookups entry.
     ///
     /// A request that was never provided (`[]`) loses only its lookups entry.
     /// An expired `[x, y]` loses both its lookups and preimages entries.
     /// A `[x]` request, or an expired `[x, y, w]`, is marked unavailable from the current timeslot.
     /// Any other request returns HUH.
+    /// Only the service itself and its effective supervisor may forget its preimages.
     pub async fn host_forget(
         vm: &VMState,
         state_provider: Arc<S>,
@@ -960,13 +987,13 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
         // --- Check Preimage Length (Err: HUH)
 
         // A length of `2^32 − 2` or more gives `HUH` even when the hash is unreadable.
-        let Some(preimage_size) = read_reg_as_preimage_length(vm, 8) else {
+        let Some(preimage_size) = read_reg_as_preimage_length(vm, 9) else {
             continue_huh!(gas)
         };
 
         // --- Read from Memory (Err: Panic)
 
-        let Ok(offset) = vm.read_reg_as_mem_address(7) else {
+        let Ok(offset) = vm.read_reg_as_mem_address(8) else {
             host_call_panic!(gas)
         };
         if !vm.memory.is_address_range_readable(offset, HASH_SIZE) {
@@ -977,13 +1004,20 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
         };
         let lookup_hash = Hash32::decode(&mut lookup_hash_octets.as_slice())?;
 
+        // --- Check Service and Privilege (Err: WHO & HUH)
+
+        let service_id = match resolve_service_to_mutate(vm, 7, x, state_provider.clone()).await? {
+            Ok(service_id) => service_id,
+            Err(return_code) => continue_with_code!(return_code, gas),
+        };
+
         // --- Check Preimage Status (Err: HUH)
 
         let lookups_key = (lookup_hash.clone(), preimage_size);
         let lookups_entry = x
             .partial_state
             .accounts_sandbox
-            .get_account_lookups_entry(state_provider.clone(), x.accumulate_host, &lookups_key)
+            .get_account_lookups_entry(state_provider.clone(), service_id, &lookups_key)
             .await?;
 
         match lookups_entry {
@@ -997,7 +1031,7 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
                             .accounts_sandbox
                             .remove_account_lookups_entry(
                                 state_provider.clone(),
-                                x.accumulate_host,
+                                service_id,
                                 lookups_key.clone(),
                             )
                             .await?;
@@ -1011,7 +1045,7 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
                             .accounts_sandbox
                             .update_account_footprints(
                                 state_provider,
-                                x.accumulate_host,
+                                service_id,
                                 AccountStorageUsageDelta {
                                     lookups_delta: lookups_usage_delta,
                                     ..Default::default()
@@ -1020,11 +1054,12 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
                             .await?;
 
                         tracing::debug!(
-                            "FORGET key=({}, {}) state_key={} prev=[], curr=None",
+                            "FORGET s={service_id} key=({}, {}) state_key={} prev=[], curr=None",
                             lookups_key.0,
                             lookups_key.1,
-                            get_account_lookups_state_key(x.accumulate_host, &lookups_key)?,
+                            get_account_lookups_state_key(service_id, &lookups_key)?,
                         );
+                        x.modified_service_ids.insert(service_id);
                         continue_ok!(gas)
                     }
                     1 => {
@@ -1034,7 +1069,7 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
                             .accounts_sandbox
                             .push_timeslot_to_account_lookups_entry(
                                 state_provider,
-                                x.accumulate_host,
+                                service_id,
                                 lookups_key.clone(),
                                 Timeslot::new(curr_timeslot_index),
                             )
@@ -1049,10 +1084,10 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
                             .map(Timeslot::slot)
                             .collect::<Vec<_>>();
                         tracing::debug!(
-                            "FORGET key=({}, {}) state_key={} prev={:?}, curr={:?}",
+                            "FORGET s={service_id} key=({}, {}) state_key={} prev={:?}, curr={:?}",
                             lookups_key.0,
                             lookups_key.1,
-                            get_account_lookups_state_key(x.accumulate_host, &lookups_key)?,
+                            get_account_lookups_state_key(service_id, &lookups_key)?,
                             lookups_timeslots
                                 .as_slice()
                                 .iter()
@@ -1060,6 +1095,7 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
                                 .collect::<Vec<_>>(),
                             updated_lookups_entry
                         );
+                        x.modified_service_ids.insert(service_id);
                         continue_ok!(gas)
                     }
                     len if len == 2 || len == 3 => {
@@ -1072,7 +1108,7 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
                                     .accounts_sandbox
                                     .remove_account_preimages_entry(
                                         state_provider.clone(),
-                                        x.accumulate_host,
+                                        service_id,
                                         lookup_hash,
                                     )
                                     .await?;
@@ -1080,7 +1116,7 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
                                     .accounts_sandbox
                                     .remove_account_lookups_entry(
                                         state_provider.clone(),
-                                        x.accumulate_host,
+                                        service_id,
                                         lookups_key.clone(),
                                     )
                                     .await?;
@@ -1097,7 +1133,7 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
                                     .accounts_sandbox
                                     .update_account_footprints(
                                         state_provider,
-                                        x.accumulate_host,
+                                        service_id,
                                         AccountStorageUsageDelta {
                                             lookups_delta: lookups_usage_delta,
                                             ..Default::default()
@@ -1106,10 +1142,10 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
                                     .await?;
 
                                 tracing::debug!(
-                                    "FORGET key=({}, {}) state_key={} prev={:?}, curr=None",
+                                    "FORGET s={service_id} key=({}, {}) state_key={} prev={:?}, curr=None",
                                     lookups_key.0,
                                     lookups_key.1,
-                                    get_account_lookups_state_key(x.accumulate_host, &lookups_key)?,
+                                    get_account_lookups_state_key(service_id, &lookups_key)?,
                                     lookups_timeslots
                                         .as_slice()
                                         .iter()
@@ -1127,7 +1163,7 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
                                     .accounts_sandbox
                                     .drain_account_lookups_entry_timeslots(
                                         state_provider.clone(),
-                                        x.accumulate_host,
+                                        service_id,
                                         lookups_key.clone(),
                                     )
                                     .await?;
@@ -1136,7 +1172,7 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
                                     .accounts_sandbox
                                     .extend_timeslots_to_account_lookups_entry(
                                         state_provider,
-                                        x.accumulate_host,
+                                        service_id,
                                         lookups_key.clone(),
                                         vec![
                                             prev_last_timeslot,
@@ -1155,10 +1191,10 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
                                     .collect::<Vec<_>>();
 
                                 tracing::debug!(
-                                    "FORGET key=({}, {}) state_key={} prev={:?}, curr={:?}",
+                                    "FORGET s={service_id} key=({}, {}) state_key={} prev={:?}, curr={:?}",
                                     lookups_key.0,
                                     lookups_key.1,
-                                    get_account_lookups_state_key(x.accumulate_host, &lookups_key)?,
+                                    get_account_lookups_state_key(service_id, &lookups_key)?,
                                     lookups_timeslots
                                         .as_slice()
                                         .iter()
@@ -1171,6 +1207,7 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
                             // Not expired
                             continue_huh!(gas)
                         }
+                        x.modified_service_ids.insert(service_id);
                         continue_ok!(gas)
                     }
                     _ => continue_huh!(gas),

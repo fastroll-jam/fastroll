@@ -495,29 +495,29 @@ impl<S: HostStateProvider> AccumulateHostContext<S> {
         Ok(new_service_id)
     }
 
-    pub async fn update_accumulator_metadata(
+    /// Used by `UPGRADE` host call
+    pub async fn upgrade_account(
         &mut self,
         state_provider: Arc<S>,
+        service_id: ServiceId,
         code_hash: CodeHash,
         gas_limit_accumulate: UnsignedGas,
         gas_limit_on_transfer: UnsignedGas,
     ) -> Result<(), HostCallError> {
-        let accumulator_metadata = self
+        let metadata = self
             .partial_state
             .accounts_sandbox
-            .get_mut_account_metadata(state_provider.clone(), self.accumulate_host)
+            .get_mut_account_metadata(state_provider.clone(), service_id)
             .await?
-            .ok_or(HostCallError::PartialStateError(
-                PartialStateError::AccumulatorAccountNotInitialized(self.accumulate_host),
-            ))?;
+            .ok_or(HostCallError::AccountNotFound(service_id))?;
 
-        accumulator_metadata.code_hash = code_hash;
-        accumulator_metadata.gas_limit_accumulate = gas_limit_accumulate;
-        accumulator_metadata.gas_limit_on_transfer = gas_limit_on_transfer;
+        metadata.code_hash = code_hash;
+        metadata.gas_limit_accumulate = gas_limit_accumulate;
+        metadata.gas_limit_on_transfer = gas_limit_on_transfer;
 
         self.partial_state
             .accounts_sandbox
-            .mark_account_metadata_updated(state_provider, self.accumulate_host)
+            .mark_account_metadata_updated(state_provider, service_id)
             .await?;
         Ok(())
     }
