@@ -1,7 +1,6 @@
 use crate::{
     context::partial_state::{
-        AccountBalance, AccountSandbox, AccountsSandboxMap, AccumulatePartialState,
-        SandboxEntryVersioned,
+        AccountSandbox, AccountsSandboxMap, AccumulatePartialState, SandboxEntryVersioned,
     },
     error::{HostCallError, PartialStateError},
     inner_vm::{InnerPVM, ProgramModule},
@@ -368,22 +367,6 @@ impl<S: HostStateProvider> AccumulateHostContext<S> {
     /// Used by `DESIGNATE` host call
     pub fn assign_new_staging_set(&mut self, staging_set: StagingSet) {
         self.partial_state.new_staging_set = Some(staging_set);
-    }
-
-    pub async fn subtract_accumulator_balance(
-        &mut self,
-        state_provider: Arc<S>,
-        amount: Balance,
-    ) -> Result<(), HostCallError> {
-        self.partial_state
-            .subtract_account_balance(
-                state_provider,
-                self.accumulate_host,
-                AccountBalance::Regular,
-                amount,
-            )
-            .await?;
-        Ok(())
     }
 
     pub async fn add_accumulator_balance(

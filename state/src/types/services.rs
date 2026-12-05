@@ -207,16 +207,6 @@ impl AccountMetadata {
         self.balance
     }
 
-    /// Adds balance to the account and returns the updated balance.
-    /// Returns `None` if the balance overflows.
-    #[allow(clippy::manual_inspect)]
-    pub fn add_balance(&mut self, amount: Balance) -> Option<Balance> {
-        self.balance.checked_add(amount).map(|new_balance| {
-            self.balance = new_balance;
-            new_balance
-        })
-    }
-
     /// Get the account threshold balance (t), saturating at `2^64 − 1`
     pub fn threshold_balance(&self) -> Balance {
         Balance::try_from(self.threshold_balance_unbounded()).unwrap_or(Balance::MAX)

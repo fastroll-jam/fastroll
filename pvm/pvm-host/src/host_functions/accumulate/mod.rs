@@ -47,6 +47,9 @@ const BLESS_KEEP_CURRENT: RegValue = RegValue::MAX;
 /// The `BLESS` assign service entry that keeps the current assign service of its core.
 const BLESS_KEEP_CURRENT_ASSIGN_SERVICE: ServiceId = ServiceId::MAX;
 
+/// Octets of the parameters that `NEW` reads from the memory, which are the code hash, code length, two gas limits and gratis storage offset.
+const NEW_ACCOUNT_PARAMS_SIZE: usize = HASH_SIZE + 4 + 8 + 8 + 8;
+
 pub struct AccumulateHostFunction<S> {
     _phantom: PhantomData<S>,
 }
@@ -357,13 +360,14 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
         continue_with_vm_change!(gas: gas, r7: vm.gas_counter as UnsignedGas - gas)
     }
 
-    /// Creates a new service account with an address derived from the hash of
-    /// the accumulate host address, the current epochal entropy, and the block timeslot index.
+    /// Creates a new service account, with the accumulate host as its parent and supervisor.
+    /// Its id is derived from the accumulate host, the current epochal entropy and the block timeslot index, unless the registrar asks for a small id.
     ///
-    /// The code hash is loaded into memory, and the two gas limits and the gratis storage offset
-    /// are provided as arguments in registers.
+    /// The specified service account pays the threshold balance of the new account.
+    /// The balance flags select the balance to debit and the balance of the new account to credit, which also decides who may fund it.
     ///
-    /// The account storage and lookup dictionary are initialized as empty.
+    /// The code hash, the code length, the two gas limits and the gratis storage offset are read from the memory.
+    /// The account storage is empty, and the preimages hold only a request for the code.
     pub async fn host_new(
         vm: &VMState,
         state_provider: Arc<S>,
@@ -377,19 +381,24 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
 
         // --- Read from Memory (Err: Panic)
 
-        let Ok(offset) = vm.read_reg_as_mem_address(7) else {
+        let Ok(offset) = vm.read_reg_as_mem_address(10) else {
             host_call_panic!(gas)
         };
-        let Ok(code_lookup_len) = vm.read_reg_as_u32(8) else {
-            host_call_panic!(gas)
-        };
-
-        if !vm.memory.is_address_range_readable(offset, HASH_SIZE) {
+        if !vm
+            .memory
+            .is_address_range_readable(offset, NEW_ACCOUNT_PARAMS_SIZE)
+        {
             host_call_panic!(gas)
         }
-        let Ok(code_hash_octets) = vm.memory.read_bytes(offset, HASH_SIZE) else {
+        let Ok(new_account_params) = vm.memory.read_bytes(offset, NEW_ACCOUNT_PARAMS_SIZE) else {
             host_call_panic!(gas)
         };
+        let mut new_account_params = new_account_params.as_slice();
+        let code_hash = Hash32::decode(&mut new_account_params)?;
+        let code_lookup_len = u32::decode_fixed(&mut new_account_params, 4)?;
+        let gas_limit_accumulate = UnsignedGas::decode_fixed(&mut new_account_params, 8)?;
+        let gas_limit_on_transfer = UnsignedGas::decode_fixed(&mut new_account_params, 8)?;
+        let gratis_storage_offset = Balance::decode_fixed(&mut new_account_params, 8)?;
 
         // --- Check Code Preimage Length (Err: HUH)
 
@@ -397,40 +406,61 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
             continue_huh!(gas)
         }
 
-        // --- Check Privilege (Err: HUH)
+        // --- Check Funding Service (Err: WHO)
 
-        let Ok(gratis_storage_offset) = vm.read_reg_as_balance(11) else {
-            unreachable!(
-                "as_balance() conversion should not fail: both RegValue and Balance are u64"
-            )
+        let Some(funding_service) = read_reg_as_service_id_or_caller(vm, 7, x.accumulate_host)
+        else {
+            continue_who!(gas)
         };
+        let Some(funding_service_supervisor) = x
+            .partial_state
+            .accounts_sandbox
+            .effective_supervisor(state_provider.clone(), funding_service)
+            .await?
+        else {
+            continue_who!(gas)
+        };
+
+        // --- Check Balance Flags and Privileges (Err: HUH)
+
+        let Some(balances) = TransferBalances::from_flags(vm.read_reg(9)) else {
+            continue_huh!(gas)
+        };
+        if !balances.may_be_debited_by(
+            x.accumulate_host,
+            funding_service,
+            funding_service_supervisor,
+        ) {
+            continue_huh!(gas)
+        }
         // Only the privileged manager service can create new accounts with gratis storage
         if gratis_storage_offset != 0 && x.accumulate_host != x.partial_state.manager_service {
             continue_huh!(gas)
         }
 
-        // --- Check Balance (Err: CASH)
+        // --- Check Funding Service Balance (Err: CASH)
 
         let new_account_threshold_balance =
             AccountMetadata::get_initial_threshold_balance(code_lookup_len, gratis_storage_offset);
-
-        // Check if the accumulate host service account's balance is sufficient
-        // and subtract by the initial threshold balance to be transferred to the new account.
-        let accumulator_metadata = x.get_accumulator_metadata(state_provider.clone()).await?;
-        let accumulator_balance = accumulator_metadata.balance();
-        let accumulator_threshold_balance = accumulator_metadata.threshold_balance();
-        let accumulator_created_at = accumulator_metadata.created_at;
-
-        if accumulator_balance.saturating_sub(accumulator_threshold_balance)
-            < new_account_threshold_balance
-        {
+        let funding_service_metadata = x
+            .partial_state
+            .accounts_sandbox
+            .get_account_metadata(state_provider.clone(), funding_service)
+            .await?
+            .ok_or(HostCallError::AccountNotFound(funding_service))?; // unreachable (the service exists)
+        if !can_debit(
+            funding_service_metadata,
+            balances.debited,
+            new_account_threshold_balance,
+            new_account_threshold_balance,
+        ) {
             continue_cash!(gas)
         }
 
         // --- Check Small Service ID Validity (Err: FULL)
 
         // Not used if this value is larger than `MIN_PUBLIC_SERVICE_ID`
-        let new_small_service_id = vm.read_reg_as_service_id(12).unwrap_or(ServiceId::MAX);
+        let new_small_service_id = vm.read_reg_as_service_id(8).unwrap_or(ServiceId::MAX);
         let accumulate_host_is_registrar =
             x.accumulate_host == x.partial_state.registrar_service.current();
         let has_small_service_id =
@@ -447,20 +477,32 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
 
         // --- OK
 
-        x.subtract_accumulator_balance(state_provider.clone(), new_account_threshold_balance)
+        x.partial_state
+            .subtract_account_balance(
+                state_provider.clone(),
+                funding_service,
+                balances.debited,
+                new_account_threshold_balance,
+            )
             .await?;
+        x.modified_service_ids.insert(funding_service);
 
-        let code_hash = Hash32::decode(&mut code_hash_octets.as_slice())?;
-        let gas_limit_g = vm.read_reg(9);
-        let gas_limit_m = vm.read_reg(10);
+        let (balance, supervisor_balance) = match balances.credited {
+            AccountBalance::Regular => (new_account_threshold_balance, 0),
+            AccountBalance::Supervisor => (0, new_account_threshold_balance),
+        };
+        let accumulate_host_created_at = x
+            .get_accumulator_metadata(state_provider.clone())
+            .await?
+            .created_at;
         let new_account_fields = NewAccountFields {
             code_hash: code_hash.clone(),
             supervisor_service_id: x.accumulate_host,
-            supervisor_created_at: accumulator_created_at,
-            balance: new_account_threshold_balance,
-            supervisor_balance: 0,
-            gas_limit_accumulate: gas_limit_g,
-            gas_limit_on_transfer: gas_limit_m,
+            supervisor_created_at: accumulate_host_created_at,
+            balance,
+            supervisor_balance,
+            gas_limit_accumulate,
+            gas_limit_on_transfer,
             code_lookups_key: (code_hash, code_lookup_len),
             gratis_storage_offset,
             created_at: curr_timeslot_index,
@@ -488,8 +530,9 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
         };
 
         tracing::debug!(
-            "NEW service_id={new_service_id} parent={}",
-            x.accumulate_host
+            "NEW service_id={new_service_id} parent={} funded_by={funding_service} ({:?} balance)",
+            x.accumulate_host,
+            balances.debited,
         );
         continue_with_vm_change!(gas: gas,r7: new_service_id)
     }
