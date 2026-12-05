@@ -19,7 +19,7 @@ use fr_common::{
     },
     AuthHash, Balance, BeefyRoot, BlockHeaderHash, ByteEncodable, CodeHash, EntropyHash, Hash32,
     Octets, PreimagesKey, SegmentRoot, ServiceId, SignedGas, StateRoot, StorageKey, UnsignedGas,
-    WorkPackageHash, HASH_SIZE, SEGMENT_SIZE,
+    WorkPackageHash, HASH_SIZE, MIN_BALANCE_PER_ITEM, MIN_BASIC_BALANCE, SEGMENT_SIZE,
 };
 use fr_crypto::{hash, Blake2b256};
 use fr_pvm_core::{
@@ -464,6 +464,7 @@ mod fetch_tests {
             let context = AccumulateHostContext {
                 accumulate_host: 0,
                 partial_state: AccumulatePartialState::default(),
+                modified_service_ids: BTreeSet::new(),
                 next_new_service_id: 0,
                 deferred_transfers: vec![],
                 yielded_accumulate_hash: None,
@@ -1964,16 +1965,25 @@ mod write_tests {
             items_footprint: u32,
             octets_footprint: u64,
         ) -> Result<(HostCallResult, Option<Octets>), Box<dyn Error>> {
+            self.write_with_state_provider(
+                self.prepare_state_provider()
+                    .with_footprints(self.accumulate_host, items_footprint, octets_footprint)
+                    .with_gratis_storage_offset(self.accumulate_host, Balance::MAX),
+            )
+            .await
+        }
+
+        /// Writes the storage entry and returns the host-call result and the storage entry after the host call.
+        async fn write_with_state_provider(
+            &self,
+            state_provider: MockStateManager,
+        ) -> Result<(HostCallResult, Option<Octets>), Box<dyn Error>> {
             let vm = self
                 .prepare_vm_builder()?
                 .with_mem_readable_range(self.mem_readable_range_for_key.clone())?
                 .with_mem_readable_range(self.mem_readable_range_for_data.clone())?
                 .build();
-            let state_provider = Arc::new(
-                self.prepare_state_provider()
-                    .with_footprints(self.accumulate_host, items_footprint, octets_footprint)
-                    .with_gratis_storage_offset(self.accumulate_host, Balance::MAX),
-            );
+            let state_provider = Arc::new(state_provider);
             let mut context = self
                 .prepare_invocation_context(state_provider.clone())
                 .await?;
@@ -2195,6 +2205,50 @@ mod write_tests {
             .await?
             .expect("Storage entry should exist");
         assert_eq!(storage_entry_added.0, fixture.prev_storage_data.unwrap());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_write_threshold_balance_backed_by_supervisor_balance(
+    ) -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        let fixture = WriteTestFixture {
+            accumulate_host_balance: Balance::MAX,
+            prev_storage_data: None,
+            prev_storage_data_size: 0,
+            ..Default::default()
+        };
+        // The new entry takes the octets footprint to `2^64 − 1` and the items footprint to 1, and so the threshold balance past `2^64 − 1` by `B_S + B_I`
+        let new_entry_octets_footprint =
+            34 + (fixture.storage_key_size + fixture.storage_data_size) as u64;
+        let required_supervisor_balance = MIN_BASIC_BALANCE + MIN_BALANCE_PER_ITEM;
+        for (supervisor_balance, expected_result, is_written) in [
+            (
+                required_supervisor_balance,
+                fixture.host_call_result_successful_no_prev_entry(),
+                true,
+            ),
+            (
+                required_supervisor_balance - 1,
+                fixture.host_call_result_full(),
+                false,
+            ),
+        ] {
+            let (res, storage_entry) = fixture
+                .write_with_state_provider(
+                    fixture
+                        .prepare_state_provider()
+                        .with_supervisor_balance(fixture.accumulate_host, supervisor_balance)
+                        .with_footprints(
+                            fixture.accumulate_host,
+                            0,
+                            u64::MAX - new_entry_octets_footprint,
+                        ),
+                )
+                .await?;
+            assert_eq!(res, expected_result);
+            assert_eq!(storage_entry.is_some(), is_written);
+        }
         Ok(())
     }
 

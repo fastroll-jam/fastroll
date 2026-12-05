@@ -31,7 +31,12 @@ use fr_state::{
         AccountPreimagesEntry, AccountStorageEntry, AuthQueue, Timeslot,
     },
 };
-use std::{collections::HashMap, error::Error, ops::Range, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashMap},
+    error::Error,
+    ops::Range,
+    sync::Arc,
+};
 
 #[derive(Default)]
 struct MockAccountState {
@@ -164,6 +169,19 @@ impl MockStateManager {
             .get_mut(&service_id)
             .expect("Service not found");
         account.metadata.balance = balance;
+        self
+    }
+
+    pub(crate) fn with_supervisor_balance(
+        mut self,
+        service_id: ServiceId,
+        supervisor_balance: Balance,
+    ) -> Self {
+        let account = self
+            .accounts
+            .get_mut(&service_id)
+            .expect("Service not found");
+        account.metadata.supervisor_balance = supervisor_balance;
         self
     }
 
@@ -374,6 +392,7 @@ impl InvocationContextBuilder {
         let context = AccumulateHostContext::new(
             state_provider.clone(),
             partial_state,
+            BTreeSet::new(),
             accumulate_host,
             curr_entropy,
             curr_timeslot_index,

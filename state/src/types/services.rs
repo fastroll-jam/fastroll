@@ -227,11 +227,17 @@ impl AccountMetadata {
     }
 
     /// Computes the threshold balance `a_t` as a natural number, which reaches `2^64` for an octets footprint near `2^64`.
-    fn threshold_balance_unbounded(&self) -> u128 {
+    /// Used to compare with `footprint_backing_balance`, which may cover such a value.
+    pub fn threshold_balance_unbounded(&self) -> u128 {
         (u128::from(MIN_BASIC_BALANCE)
             + u128::from(MIN_BALANCE_PER_ITEM) * u128::from(self.items_footprint)
             + u128::from(MIN_BALANCE_PER_OCTET) * u128::from(self.octets_footprint))
         .saturating_sub(u128::from(self.gratis_storage_offset))
+    }
+
+    /// Computes the balance `b + x` that must cover the threshold balance `a_t`, which may reach `2^64`.
+    pub fn footprint_backing_balance(&self) -> u128 {
+        u128::from(self.balance) + u128::from(self.supervisor_balance)
     }
 
     /// Calculates the state delta of the storage footprints caused by replacing `prev_entry`
@@ -269,15 +275,15 @@ impl AccountMetadata {
         }
     }
 
-    /// Simulates mutating account storages to get the estimated threshold balance required after the mutation.
+    /// Simulates mutating account storages to get the unbounded threshold balance required after the mutation.
     /// Used to evaluate validity of such mutation in host functions that update the account storages.
     ///
-    /// Returns `None` when the mutation takes the items footprint to `2^32` or more, the octets footprint to `2^64` or more, or the threshold balance to `2^64` or more, which no balance covers.
+    /// Returns `None` when the mutation takes the items footprint to `2^32` or more, or the octets footprint to `2^64` or more.
     pub fn simulate_threshold_balance_after_mutation(
         &self,
         storage_usage_delta: Option<StorageUsageDelta>,
         lookups_usage_delta: Option<StorageUsageDelta>,
-    ) -> Option<Balance> {
+    ) -> Option<u128> {
         let footprint_delta = AccountFootprintDelta::from(AccountStorageUsageDelta {
             storage_delta: storage_usage_delta.unwrap_or_default(),
             lookups_delta: lookups_usage_delta.unwrap_or_default(),
@@ -296,7 +302,7 @@ impl AccountMetadata {
             octets_footprint: u64::try_from(octets_footprint).ok()?,
             ..self.clone()
         };
-        Balance::try_from(simulated.threshold_balance_unbounded()).ok()
+        Some(simulated.threshold_balance_unbounded())
     }
 
     pub const fn get_initial_threshold_balance(

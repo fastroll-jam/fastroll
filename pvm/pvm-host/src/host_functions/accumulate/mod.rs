@@ -887,7 +887,7 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
                     continue_full!(gas)
                 };
 
-                if simulated_threshold_balance > accumulator_metadata.balance() {
+                if simulated_threshold_balance > accumulator_metadata.footprint_backing_balance() {
                     continue_full!(gas)
                 }
 

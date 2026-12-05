@@ -14,8 +14,8 @@ use fr_codec::prelude::*;
 use fr_common::{
     utils::tracing::setup_tracing, AuthHash, Balance, ByteArray, ByteEncodable, CodeHash,
     CoreIndex, Hash32, Octets, ServiceId, SignedGas, TimeslotIndex, UnsignedGas, AUTH_QUEUE_SIZE,
-    CORE_COUNT, HASH_SIZE, MAX_PREIMAGE_LENGTH, MAX_VALIDATOR_COUNT, MIN_PUBLIC_SERVICE_ID,
-    PREIMAGE_EXPIRATION_PERIOD, TRANSFER_MEMO_SIZE,
+    CORE_COUNT, HASH_SIZE, MAX_PREIMAGE_LENGTH, MAX_VALIDATOR_COUNT, MIN_BALANCE_PER_ITEM,
+    MIN_BASIC_BALANCE, MIN_PUBLIC_SERVICE_ID, PREIMAGE_EXPIRATION_PERIOD, TRANSFER_MEMO_SIZE,
 };
 use fr_crypto::{
     hash,
@@ -1542,6 +1542,12 @@ mod checkpoint_tests {
             .prepare_invocation_context(state_provider.clone())
             .await?;
 
+        context
+            .get_mut_accumulate_x()
+            .unwrap()
+            .modified_service_ids
+            .insert(fixture.accumulate_host);
+
         // Compare accumulate context X & Y before host-call
         let x = context.get_accumulate_x().unwrap();
         let y = context.get_accumulate_y().unwrap();
@@ -1565,6 +1571,7 @@ mod checkpoint_tests {
             x.partial_state.always_accumulate_services,
             y.partial_state.always_accumulate_services
         );
+        assert_ne!(x.modified_service_ids, y.modified_service_ids);
 
         // Check host-call result
         let res = AccumulateHostFunction::<MockStateManager>::host_checkpoint(&vm, &mut context)?;
@@ -1593,6 +1600,7 @@ mod checkpoint_tests {
             x.partial_state.always_accumulate_services,
             y.partial_state.always_accumulate_services
         );
+        assert_eq!(x.modified_service_ids, y.modified_service_ids);
         Ok(())
     }
 }
@@ -4019,6 +4027,57 @@ mod solicit_tests {
             )
             .await?;
         assert!(lookups_entry_updated.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_solicit_threshold_balance_backed_by_supervisor_balance(
+    ) -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        let fixture = SolicitTestFixture {
+            accumulate_host_balance: Balance::MAX,
+            ..Default::default()
+        };
+        // A new request takes the octets footprint to `2^64 − 1` and the items footprint to 2, and so the threshold balance past `2^64 − 1` by `B_S + 2 B_I`
+        let new_request_octets_footprint = 81 + u64::from(fixture.preimage_size);
+        let required_supervisor_balance = MIN_BASIC_BALANCE + 2 * MIN_BALANCE_PER_ITEM;
+        for (supervisor_balance, expected_result) in [
+            (
+                required_supervisor_balance,
+                SolicitTestFixture::host_call_result_successful(),
+            ),
+            (
+                required_supervisor_balance - 1,
+                SolicitTestFixture::host_call_result_full(),
+            ),
+        ] {
+            let vm = fixture
+                .prepare_vm_builder()?
+                .with_mem_readable_range(fixture.mem_readable_range.clone())?
+                .build();
+            let state_provider = Arc::new(
+                fixture
+                    .prepare_state_provider_no_lookups_entry()
+                    .with_supervisor_balance(fixture.accumulate_host, supervisor_balance)
+                    .with_footprints(
+                        fixture.accumulate_host,
+                        0,
+                        u64::MAX - new_request_octets_footprint,
+                    ),
+            );
+            let mut context = fixture
+                .prepare_invocation_context(state_provider.clone())
+                .await?;
+
+            let res = AccumulateHostFunction::<MockStateManager>::host_solicit(
+                &vm,
+                state_provider,
+                &mut context,
+                fixture.curr_timeslot_index,
+            )
+            .await?;
+            assert_eq!(res, expected_result);
+        }
         Ok(())
     }
 

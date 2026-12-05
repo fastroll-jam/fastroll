@@ -1,6 +1,7 @@
 use crate::{
     context::partial_state::{
-        AccountSandbox, AccountsSandboxMap, AccumulatePartialState, SandboxEntryVersioned,
+        AccountBalance, AccountSandbox, AccountsSandboxMap, AccumulatePartialState,
+        SandboxEntryVersioned,
     },
     error::{HostCallError, PartialStateError},
     inner_vm::{InnerPVM, ProgramModule},
@@ -27,7 +28,7 @@ use fr_state::{
     },
 };
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     marker::PhantomData,
     sync::Arc,
 };
@@ -181,6 +182,10 @@ pub struct AccumulateHostContext<S: HostStateProvider> {
     pub accumulate_host: ServiceId,
     /// **`u`**: Global state partially copied as an accumulation context
     pub partial_state: AccumulatePartialState<S>,
+    /// **`w`**: Services modified by the accumulation, initially the accumulate host if it receives a deferred transfer.
+    /// A successful host call adds each service that it mutates, even if the account stays the same (e.g. a transfer of 0).
+    /// Creating a service does not add its id, and reading a service into the partial state does not either.
+    pub modified_service_ids: BTreeSet<ServiceId>,
     /// `i`: Next new service account index, carefully chosen to avoid collision.
     /// In the parallelized accumulation context, each single-service accumulation has different
     /// initial values for this since accumulate host service id is used as input of the `check` function.
@@ -202,6 +207,7 @@ impl<S: HostStateProvider> Clone for AccumulateHostContext<S> {
         Self {
             accumulate_host: self.accumulate_host,
             partial_state: self.partial_state.clone(),
+            modified_service_ids: self.modified_service_ids.clone(),
             next_new_service_id: self.next_new_service_id,
             deferred_transfers: self.deferred_transfers.clone(),
             yielded_accumulate_hash: self.yielded_accumulate_hash.clone(),
@@ -216,6 +222,7 @@ impl<S: HostStateProvider> AccumulateHostContext<S> {
     pub async fn new(
         state_provider: Arc<S>,
         partial_state: AccumulatePartialState<S>,
+        modified_service_ids: BTreeSet<ServiceId>,
         accumulate_host: ServiceId,
         curr_entropy: EntropyHash,
         timeslot_index: TimeslotIndex,
@@ -232,6 +239,7 @@ impl<S: HostStateProvider> AccumulateHostContext<S> {
             .await?,
             accumulate_host,
             partial_state,
+            modified_service_ids,
             deferred_transfers: Vec::new(),
             yielded_accumulate_hash: None,
             provided_preimages: HashSet::new(),
@@ -368,7 +376,12 @@ impl<S: HostStateProvider> AccumulateHostContext<S> {
         amount: Balance,
     ) -> Result<(), HostCallError> {
         self.partial_state
-            .subtract_account_balance(state_provider, self.accumulate_host, amount)
+            .subtract_account_balance(
+                state_provider,
+                self.accumulate_host,
+                AccountBalance::Regular,
+                amount,
+            )
             .await?;
         Ok(())
     }

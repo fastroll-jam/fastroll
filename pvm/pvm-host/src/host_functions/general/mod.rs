@@ -535,7 +535,7 @@ impl<S: HostStateProvider> GeneralHostFunction<S> {
                 continue_full!(gas)
             };
 
-            if simulated_threshold_balance > metadata.balance {
+            if simulated_threshold_balance > metadata.footprint_backing_balance() {
                 continue_full!(gas)
             }
         }

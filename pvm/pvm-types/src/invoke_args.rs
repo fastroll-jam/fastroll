@@ -131,6 +131,12 @@ impl AccumulateInputs {
         &self.inputs
     }
 
+    pub fn has_deferred_transfers(&self) -> bool {
+        self.inputs
+            .iter()
+            .any(|input| matches!(input, AccumulateInput::Transfer(_)))
+    }
+
     pub fn regular_balance_credit(&self) -> Balance {
         self.regular_balance_credit
     }

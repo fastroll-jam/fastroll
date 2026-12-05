@@ -387,6 +387,37 @@ impl<S: HostStateProvider> AccountsSandboxMap<S> {
             .and_then(|sandbox| sandbox.metadata.as_mut()))
     }
 
+    /// Resolves the effective supervisor `d[s]_e` of a service `s` in the accounts `d` of the partial state.
+    /// It is the designated supervisor if that service exists and has the recorded creation timeslot, else the service itself.
+    /// Returns `None` if the service doesn't exist.
+    ///
+    /// On the partial state of a single-service accumulation, the result follows the changes of that accumulation.
+    /// On the partial state union of `Δ*`, it is the effective supervisor at the start of the round, as long as no result of the round is merged yet.
+    pub async fn effective_supervisor(
+        &mut self,
+        state_provider: Arc<S>,
+        service_id: ServiceId,
+    ) -> Result<Option<ServiceId>, PartialStateError> {
+        let Some(metadata) = self
+            .get_account_metadata(state_provider.clone(), service_id)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let supervisor_service_id = metadata.supervisor_service_id;
+        let supervisor_created_at = metadata.supervisor_created_at;
+
+        let is_supervisor_effective = self
+            .get_account_metadata(state_provider, supervisor_service_id)
+            .await?
+            .is_some_and(|supervisor| supervisor.created_at == supervisor_created_at);
+        Ok(Some(if is_supervisor_effective {
+            supervisor_service_id
+        } else {
+            service_id
+        }))
+    }
+
     async fn get_account_metadata_clean(
         &mut self,
         state_provider: Arc<S>,
@@ -1381,22 +1412,19 @@ impl<S: HostStateProvider> AccumulatePartialState<S> {
         }
     }
 
+    /// Subtracts `amount` from the `account_balance` of `service_id`, failing on an underflow.
     pub async fn subtract_account_balance(
         &mut self,
         state_provider: Arc<S>,
         service_id: ServiceId,
+        account_balance: AccountBalance,
         amount: Balance,
     ) -> Result<(), PartialStateError> {
-        self.update_account_balance(
-            state_provider,
-            service_id,
-            AccountBalance::Regular,
-            |balance| {
-                balance
-                    .checked_sub(amount)
-                    .ok_or(PartialStateError::AccountBalanceUnderflow(service_id))
-            },
-        )
+        self.update_account_balance(state_provider, service_id, account_balance, |balance| {
+            balance
+                .checked_sub(amount)
+                .ok_or(PartialStateError::AccountBalanceUnderflow(service_id))
+        })
         .await
     }
 
@@ -1421,7 +1449,7 @@ impl<S: HostStateProvider> AccumulatePartialState<S> {
 
     /// Adds `amount` to the `account_balance` of `service_id`, capping it at `2^64-1` instead of failing.
     ///
-    /// Note: GP gives no balance when the deferred transfers received in one accumulation take it above `2^64-1`.
+    /// Note: GP gives no balance when a credit takes it above `2^64-1`, e.g. the deferred transfers received in one accumulation.
     pub async fn saturating_add_account_balance(
         &mut self,
         state_provider: Arc<S>,
@@ -1609,6 +1637,69 @@ mod tests {
 
         assert_eq!(manager_result.current(), 30);
         assert_eq!(merge_and_confirm(original, &[&manager_result]), 30);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_effective_supervisor() -> Result<(), Box<dyn Error>> {
+        let supervisor = 1;
+        let supervisor_created_at = 7;
+        let junior = 2;
+        let junior_of_earlier_service = 3;
+        let junior_of_missing_service = 4;
+        let missing_service = 5;
+        let account_of =
+            |created_at, supervisor_service_id, supervisor_created_at| AccountMetadata {
+                created_at,
+                supervisor_service_id,
+                supervisor_created_at,
+                ..Default::default()
+            };
+        let state_provider = Arc::new(
+            MockStateManager::builder()
+                .with_account(
+                    supervisor,
+                    account_of(supervisor_created_at, supervisor, supervisor_created_at),
+                )
+                .with_account(junior, account_of(9, supervisor, supervisor_created_at))
+                // Designated when an earlier service held the id of the supervisor
+                .with_account(
+                    junior_of_earlier_service,
+                    account_of(9, supervisor, supervisor_created_at - 1),
+                )
+                .with_account(
+                    junior_of_missing_service,
+                    account_of(9, missing_service, supervisor_created_at),
+                ),
+        );
+        let mut accounts_sandbox = AccountsSandboxMap::default();
+
+        for (service_id, expected_supervisor) in [
+            (supervisor, Some(supervisor)),
+            (junior, Some(supervisor)),
+            (junior_of_earlier_service, Some(junior_of_earlier_service)),
+            (junior_of_missing_service, Some(junior_of_missing_service)),
+            (missing_service, None),
+        ] {
+            assert_eq!(
+                accounts_sandbox
+                    .effective_supervisor(state_provider.clone(), service_id)
+                    .await?,
+                expected_supervisor,
+                "effective supervisor of s={service_id}"
+            );
+        }
+
+        // The partial state no longer holds the supervisor
+        accounts_sandbox
+            .mark_account_metadata_removed(state_provider.clone(), supervisor)
+            .await?;
+        assert_eq!(
+            accounts_sandbox
+                .effective_supervisor(state_provider, junior)
+                .await?,
+            Some(junior)
+        );
         Ok(())
     }
 

@@ -21,7 +21,11 @@ use fr_pvm_types::{
     invoke_results::AccumulationOutputHash,
 };
 use fr_state::{manager::StateManager, provider::HostStateProvider};
-use std::{collections::HashSet, marker::PhantomData, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashSet},
+    marker::PhantomData,
+    sync::Arc,
+};
 use tracing::instrument;
 
 /// `Ψ_M` invocation function arguments for `Ψ_A`
@@ -38,6 +42,8 @@ struct AccumulateVMArgs {
 pub struct AccumulateResult<S: HostStateProvider> {
     /// **`e`**: The posterior partial state
     pub partial_state: AccumulatePartialState<S>,
+    /// **`w`**: Services modified by a single-service accumulation
+    pub modified_service_ids: BTreeSet<ServiceId>,
     /// **`t`**: All transfers deferred by a single-service accumulation
     pub deferred_transfers: Vec<DeferredTransfer>,
     /// `y`: Accumulation result hash
@@ -53,6 +59,7 @@ impl<S: HostStateProvider> Default for AccumulateResult<S> {
     fn default() -> Self {
         Self {
             partial_state: AccumulatePartialState::default(),
+            modified_service_ids: BTreeSet::new(),
             deferred_transfers: Vec::new(),
             yielded_accumulate_hash: None,
             gas_used: UnsignedGas::default(),
@@ -140,6 +147,14 @@ impl<S: HostStateProvider> AccumulateInvocation<S> {
             .await?;
         }
 
+        // Receiving a deferred transfer modifies the accumulate host, even if its amount is 0
+        let modified_service_ids: BTreeSet<ServiceId> = args
+            .inputs
+            .has_deferred_transfers()
+            .then_some(args.accumulate_host)
+            .into_iter()
+            .collect();
+
         // The service code, a standard JAM program blob
         let Some(service_code) = partial_state
             .accounts_sandbox
@@ -151,14 +166,9 @@ impl<S: HostStateProvider> AccumulateInvocation<S> {
                 args.accumulate_host
             );
             // Early exit; propagate partial state mutations (e.g., received transfers amount)
-            // Here, retain only the changes by the accumulate host since we don't want to overwrite
-            // the partial_state_union with the given partial_state arg, which might have been updated
-            // by other service's accumulation.
-            partial_state
-                .accounts_sandbox
-                .retain(|service_id, _| *service_id == args.accumulate_host);
             return Ok(Some(AccumulateResult {
                 partial_state,
+                modified_service_ids,
                 accumulate_host: args.accumulate_host,
                 ..Default::default()
             }));
@@ -169,14 +179,9 @@ impl<S: HostStateProvider> AccumulateInvocation<S> {
         if code_len > MAX_SERVICE_CODE_SIZE {
             tracing::warn!("Accumulate service code exceeds maximum allowed.");
             // Early exit; propagate partial state mutations (e.g., received transfers amount)
-            // Here, retain only the changes by the accumulate host since we don't want to overwrite
-            // the partial_state_union with the given partial_state arg, which might have been updated
-            // by other service's accumulation.
-            partial_state
-                .accounts_sandbox
-                .retain(|service_id, _| *service_id == args.accumulate_host);
             return Ok(Some(AccumulateResult {
                 partial_state,
+                modified_service_ids,
                 accumulate_host: args.accumulate_host,
                 ..Default::default()
             }));
@@ -195,6 +200,7 @@ impl<S: HostStateProvider> AccumulateInvocation<S> {
         let ctx = AccumulateHostContext::new(
             state_manager.clone(),
             partial_state,
+            modified_service_ids,
             args.accumulate_host,
             curr_entropy.clone(),
             args.curr_timeslot_index,
@@ -235,6 +241,7 @@ impl<S: HostStateProvider> AccumulateInvocation<S> {
 
                 Ok(Some(AccumulateResult {
                     partial_state: x.partial_state,
+                    modified_service_ids: x.modified_service_ids,
                     deferred_transfers: x.deferred_transfers,
                     yielded_accumulate_hash: accumulate_result_hash,
                     gas_used: result.gas_used,
@@ -244,6 +251,7 @@ impl<S: HostStateProvider> AccumulateInvocation<S> {
             }
             PVMInvocationOutput::OutputUnavailable => Ok(Some(AccumulateResult {
                 partial_state: x.partial_state,
+                modified_service_ids: x.modified_service_ids,
                 deferred_transfers: x.deferred_transfers,
                 yielded_accumulate_hash: x.yielded_accumulate_hash,
                 gas_used: result.gas_used,
@@ -253,6 +261,7 @@ impl<S: HostStateProvider> AccumulateInvocation<S> {
             PVMInvocationOutput::OutOfGas(_) | PVMInvocationOutput::Panic(_) => {
                 Ok(Some(AccumulateResult {
                     partial_state: y.partial_state,
+                    modified_service_ids: y.modified_service_ids,
                     deferred_transfers: y.deferred_transfers,
                     yielded_accumulate_hash: y.yielded_accumulate_hash,
                     gas_used: result.gas_used, // Note: taking gas usage from the `x` context
@@ -267,62 +276,122 @@ impl<S: HostStateProvider> AccumulateInvocation<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_utils::{add_code_preimage, trap_program_filled_with_metadata};
     use fr_pvm_types::invoke_args::AccumulateInputs;
-    use fr_state::{test_utils::init_db_and_manager, types::AccountMetadata};
+    use fr_state::{
+        test_utils::init_db_and_manager,
+        types::{AccountMetadata, EpochEntropy},
+    };
     use std::error::Error;
 
-    #[tokio::test]
-    async fn test_accumulate_credits_deferred_transfers_without_code() -> Result<(), Box<dyn Error>>
-    {
-        let accumulate_host = 1;
-        let temp_dir = tempfile::tempdir()?;
-        let (_header_db, state_manager) = init_db_and_manager(temp_dir.path().join("db"));
-        let state_manager = Arc::new(state_manager);
-        state_manager
-            .add_account_metadata(
-                accumulate_host,
-                AccountMetadata {
-                    balance: 100,
-                    supervisor_balance: 200,
-                    ..Default::default()
-                },
-            )
-            .await?;
-        let transfer_of = |credits_supervisor_balance, amount| DeferredTransfer {
-            from: 2,
-            to: accumulate_host,
-            credits_supervisor_balance,
-            amount,
-            memo: Default::default(),
-            gas_limit: 0,
-        };
+    const NO_CODE_SERVICE: ServiceId = 1;
+    const PANICKING_SERVICE: ServiceId = 2;
+    const OVERSIZED_CODE_SERVICE: ServiceId = 3;
 
-        let mut result = AccumulateInvocation::<StateManager>::accumulate(
-            state_manager.clone(),
+    /// Creates a state manager with a service without code, one whose code panics, and one whose code exceeds `W_C`.
+    /// Each has a regular balance of 100 and a supervisor balance of 200.
+    async fn state_manager_with_services(
+        temp_dir: &tempfile::TempDir,
+    ) -> Result<Arc<StateManager>, Box<dyn Error>> {
+        let (_header_db, state_manager) = init_db_and_manager(temp_dir.path().join("db"));
+        state_manager
+            .add_epoch_entropy(EpochEntropy::default())
+            .await?;
+        for (service_id, code_len) in [
+            (NO_CODE_SERVICE, None),
+            (PANICKING_SERVICE, Some(100)),
+            (OVERSIZED_CODE_SERVICE, Some(MAX_SERVICE_CODE_SIZE + 1)),
+        ] {
+            let code_hash = match code_len {
+                Some(code_len) => {
+                    let code = trap_program_filled_with_metadata(code_len)?;
+                    add_code_preimage(&state_manager, service_id, code).await?
+                }
+                None => Hash32::default(),
+            };
+            state_manager
+                .add_account_metadata(
+                    service_id,
+                    AccountMetadata {
+                        code_hash,
+                        balance: 100,
+                        supervisor_balance: 200,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+        }
+        Ok(Arc::new(state_manager))
+    }
+
+    /// Accumulates `accumulate_host` with deferred transfers, each given as the balance it credits and its amount.
+    async fn accumulate_transfers(
+        state_manager: Arc<StateManager>,
+        accumulate_host: ServiceId,
+        transfers: &[(AccountBalance, Balance)],
+    ) -> Result<AccumulateResult<StateManager>, Box<dyn Error>> {
+        let deferred_transfers = transfers
+            .iter()
+            .map(|&(account_balance, amount)| DeferredTransfer {
+                from: 9,
+                to: accumulate_host,
+                credits_supervisor_balance: account_balance == AccountBalance::Supervisor,
+                amount,
+                memo: Default::default(),
+                gas_limit: 0,
+            })
+            .collect();
+        AccumulateInvocation::<StateManager>::accumulate(
+            state_manager,
             AccumulatePartialState::default(),
             &AccumulateInvokeArgs {
                 accumulate_host,
-                inputs: AccumulateInputs::new(
-                    vec![
-                        transfer_of(false, 3),
-                        transfer_of(true, 5),
-                        transfer_of(false, 4),
-                    ],
-                    vec![],
-                ),
+                gas_limit: 1_000,
+                inputs: AccumulateInputs::new(deferred_transfers, vec![]),
                 ..Default::default()
             },
         )
         .await?
-        .ok_or("The accumulate host exists")?;
+        .ok_or("The accumulate host should exist".into())
+    }
 
-        let balances = result
-            .partial_state
-            .accounts_sandbox
-            .get_account_metadata(state_manager, accumulate_host)
-            .await?
-            .map(|metadata| (metadata.balance, metadata.supervisor_balance));
-        assert_eq!(balances, Some((107, 205)));
+    #[tokio::test]
+    async fn test_accumulate_receives_deferred_transfers() -> Result<(), Box<dyn Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let state_manager = state_manager_with_services(&temp_dir).await?;
+
+        // The received amounts and `w` hold without code to run, and after a panic
+        for accumulate_host in [NO_CODE_SERVICE, PANICKING_SERVICE, OVERSIZED_CODE_SERVICE] {
+            for (transfers, expected_balances, is_modified) in [
+                (vec![], (100, 200), false),
+                (vec![(AccountBalance::Regular, 0)], (100, 200), true),
+                (
+                    vec![
+                        (AccountBalance::Regular, 3),
+                        (AccountBalance::Supervisor, 5),
+                        (AccountBalance::Regular, 4),
+                    ],
+                    (107, 205),
+                    true,
+                ),
+            ] {
+                let mut result =
+                    accumulate_transfers(state_manager.clone(), accumulate_host, &transfers)
+                        .await?;
+
+                let balances = result
+                    .partial_state
+                    .accounts_sandbox
+                    .get_account_metadata(state_manager.clone(), accumulate_host)
+                    .await?
+                    .map(|metadata| (metadata.balance, metadata.supervisor_balance));
+                assert_eq!(balances, Some(expected_balances));
+                assert_eq!(
+                    result.modified_service_ids,
+                    BTreeSet::from_iter(is_modified.then_some(accumulate_host))
+                );
+            }
+        }
         Ok(())
     }
 }
