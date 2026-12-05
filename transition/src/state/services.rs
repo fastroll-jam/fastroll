@@ -118,6 +118,7 @@ pub async fn transition_on_accumulate(
     let mut outer_accumulate_result = accumulate_outer(
         state_manager.clone(),
         gas_limit,
+        vec![], // No deferred transfer is pending before the first round
         reports,
         always_accumulate_services,
     )

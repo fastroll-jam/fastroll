@@ -7,7 +7,7 @@ use fr_common::{
 };
 use fr_crypto::{hash, Blake2b256};
 use fr_pvm_host::context::partial_state::{
-    AccumulatePartialState, SandboxEntryAccessor, SandboxEntryStatus,
+    AccountsSandboxMap, AccumulatePartialState, SandboxEntryAccessor, SandboxEntryStatus,
 };
 use fr_pvm_types::{
     invoke_args::{AccumulateInputs, AccumulateInvokeArgs, AccumulateOperand, DeferredTransfer},
@@ -81,6 +81,7 @@ fn max_processable_reports(
 pub async fn accumulate_outer(
     state_manager: Arc<StateManager>,
     gas_limit: UnsignedGas,
+    mut deferred_transfers: Vec<DeferredTransfer>,
     reports: &[WorkReport],
     always_accumulate_services: &BTreeMap<ServiceId, UnsignedGas>,
 ) -> Result<OuterAccumulationResult, PVMInvokeError> {
@@ -94,9 +95,6 @@ pub async fn accumulate_outer(
 
     // Initialize accumulate partial state
     let mut partial_state_union = AccumulatePartialState::new(state_manager.clone()).await?;
-
-    // There is no deferred transfers in the initial round of `Δ+`
-    let mut deferred_transfers: Vec<DeferredTransfer> = Vec::new();
 
     loop {
         let has_reports_remaining = report_idx < reports.len();
@@ -121,27 +119,42 @@ pub async fn accumulate_outer(
             0
         };
 
-        if processable_reports_prediction == 0
-            && !has_deferred_transfers
-            && always_accumulate_services.is_empty()
+        let reports_to_process =
+            reports[report_idx..report_idx + processable_reports_prediction].to_vec();
+
+        // **s** of `Δ+`
+        let mut services_accumulating_regardless_of_transfers =
+            services_with_digests(&reports_to_process);
+        services_accumulating_regardless_of_transfers
+            .extend(always_accumulate_services.keys().copied());
+
+        let effective_supervisors = resolve_effective_supervisors(
+            state_manager.clone(),
+            &mut partial_state_union.accounts_sandbox,
+            &deferred_transfers.iter().map(|t| t.to).collect(),
+        )
+        .await?;
+        let (transfers_to_process, held_back_transfers) = partition_deferred_transfers(
+            deferred_transfers,
+            services_accumulating_regardless_of_transfers,
+            &effective_supervisors,
+        );
+
+        if processable_reports_prediction
+            + transfers_to_process.len()
+            + always_accumulate_services.len()
+            == 0
         {
             break;
         }
 
-        let reports_to_process = if processable_reports_prediction > 0 {
-            reports[report_idx..report_idx + processable_reports_prediction].to_vec()
-        } else {
-            Vec::new()
-        };
-
-        let prev_deferred_transfers = deferred_transfers;
         let ParallelAccumulationResult {
             service_gas_pairs,
             new_deferred_transfers,
             service_output_pairs: output_pairs,
         } = accumulate_parallel(
             state_manager.clone(),
-            Arc::new(prev_deferred_transfers.clone()),
+            Arc::new(transfers_to_process.clone()),
             Arc::new(reports_to_process),
             Arc::new(always_accumulate_services),
             &mut partial_state_union,
@@ -152,20 +165,16 @@ pub async fn accumulate_outer(
             "Δ* Executed:\n\tservice_gas_pairs: {service_gas_pairs:?}\n\tdeferred_xfers: {new_deferred_transfers:?}\n\toutput_pairs: {output_pairs:?}",
         );
 
-        deferred_transfers = new_deferred_transfers;
+        (remaining_gas_limit, deferred_transfers) = next_round_gas_limit_and_transfers(
+            remaining_gas_limit,
+            &service_gas_pairs,
+            held_back_transfers,
+            new_deferred_transfers,
+        )?;
         report_idx += processable_reports_prediction;
-        let gas_used = checked_gas_sum(service_gas_pairs.iter().map(|pair| pair.gas))?;
-        // The next round's gas limit `g*` adds the gas of the deferred transfers created in this round
-        let new_deferred_transfer_gas =
-            checked_gas_sum(deferred_transfers.iter().map(|transfer| transfer.gas_limit))?;
-        remaining_gas_limit = remaining_gas_limit
-            .checked_add(new_deferred_transfer_gas)
-            .ok_or(PVMInvokeError::GasOverflow)?
-            .checked_sub(gas_used)
-            .ok_or(PVMInvokeError::GasOverflow)?;
         service_gas_pairs_flattened.extend(service_gas_pairs);
         service_output_pairs_flattened.extend(output_pairs.0);
-        processed_transfers.extend(prev_deferred_transfers);
+        processed_transfers.extend(transfers_to_process);
     }
 
     let service_output_pairs = AccumulationOutputPairs(service_output_pairs_flattened);
@@ -177,6 +186,87 @@ pub async fn accumulate_outer(
         partial_state_union,
         processed_transfers,
     })
+}
+
+/// Resolves the effective supervisors at the start of a round of the services in `service_ids`, leaving out those that don't exist.
+/// `accounts_sandbox` is that of the partial state union, before any result of the round is merged.
+async fn resolve_effective_supervisors(
+    state_manager: Arc<StateManager>,
+    accounts_sandbox: &mut AccountsSandboxMap<StateManager>,
+    service_ids: &BTreeSet<ServiceId>,
+) -> Result<BTreeMap<ServiceId, ServiceId>, PVMInvokeError> {
+    let mut effective_supervisors = BTreeMap::new();
+    for &service_id in service_ids {
+        if let Some(effective_supervisor) = accounts_sandbox
+            .effective_supervisor(state_manager.clone(), service_id)
+            .await?
+        {
+            effective_supervisors.insert(service_id, effective_supervisor);
+        }
+    }
+    Ok(effective_supervisors)
+}
+
+/// Partitions the pending deferred transfers of a `Δ+` round into those to process in the round (**`t!`**) and those held back for a later round (**`tQ`**).
+/// A service that processes a transfer never accumulates in the same round as its supervisor, since the received funds would be lost if its result were discarded.
+///
+/// `effective_supervisors` holds the destinations that exist at the start of the round.
+/// A transfer to a missing destination is never held back, and burns its funds.
+///
+/// Represents the function `T` of the GP.
+fn partition_deferred_transfers(
+    deferred_transfers: Vec<DeferredTransfer>,
+    services_accumulating_regardless_of_transfers: BTreeSet<ServiceId>,
+    effective_supervisors: &BTreeMap<ServiceId, ServiceId>,
+) -> (Vec<DeferredTransfer>, Vec<DeferredTransfer>) {
+    let mut accumulating_services = services_accumulating_regardless_of_transfers; // **s** and **i**
+    let mut supervisors_of_receivers = BTreeSet::new(); // supervisors of **i**, other than the receivers themselves
+
+    deferred_transfers.into_iter().partition(|transfer| {
+        let Some(&supervisor) = effective_supervisors.get(&transfer.to) else {
+            return true;
+        };
+        let is_junior = supervisor != transfer.to;
+
+        let runs_beside_supervisor = is_junior && accumulating_services.contains(&supervisor);
+        let runs_beside_junior = supervisors_of_receivers.contains(&transfer.to);
+        if runs_beside_supervisor || runs_beside_junior {
+            return false;
+        }
+
+        accumulating_services.insert(transfer.to);
+        if is_junior {
+            supervisors_of_receivers.insert(supervisor);
+        }
+        true
+    })
+}
+
+/// Derives the gas limit `g*` and the deferred transfers of the next `Δ+` round.
+///
+/// The transfers held back precede those created in this round.
+/// Only the latter add their gas, since `gas_limit` still includes the gas of the former.
+fn next_round_gas_limit_and_transfers(
+    gas_limit: UnsignedGas,
+    service_gas_pairs: &[AccumulationGasPair],
+    held_back_transfers: Vec<DeferredTransfer>,
+    new_deferred_transfers: Vec<DeferredTransfer>,
+) -> Result<(UnsignedGas, Vec<DeferredTransfer>), PVMInvokeError> {
+    let gas_used = checked_gas_sum(service_gas_pairs.iter().map(|pair| pair.gas))?;
+    let new_deferred_transfer_gas = checked_gas_sum(
+        new_deferred_transfers
+            .iter()
+            .map(|transfer| transfer.gas_limit),
+    )?;
+    let next_gas_limit = gas_limit
+        .checked_add(new_deferred_transfer_gas)
+        .ok_or(PVMInvokeError::GasOverflow)?
+        .checked_sub(gas_used)
+        .ok_or(PVMInvokeError::GasOverflow)?;
+
+    let mut next_deferred_transfers = held_back_transfers;
+    next_deferred_transfers.extend(new_deferred_transfers);
+    Ok((next_gas_limit, next_deferred_transfers))
 }
 
 /// Sums gas values and fails on overflow.
@@ -441,11 +531,7 @@ async fn accumulate_parallel(
     let mut removed_service_ids_this_round = HashSet::new();
 
     // Accumulating service groups: 1) With Digests 2) Transfer Receivers 3) Always-accumulates 4) Privileged Services
-    let services_with_digests: BTreeSet<ServiceId> = reports
-        .iter()
-        .flat_map(|wr| wr.digests.iter())
-        .map(|wd| wd.service_id)
-        .collect();
+    let services_with_digests = services_with_digests(&reports);
     let services_with_transfers: BTreeSet<ServiceId> =
         prev_deferred_transfers.iter().map(|t| t.to).collect();
     let always_accumulate_service_ids: BTreeSet<ServiceId> =
@@ -580,6 +666,14 @@ async fn accumulate_parallel(
     })
 }
 
+fn services_with_digests(reports: &[WorkReport]) -> BTreeSet<ServiceId> {
+    reports
+        .iter()
+        .flat_map(|wr| wr.digests.iter())
+        .map(|wd| wd.service_id)
+        .collect()
+}
+
 #[inline]
 fn build_operands(reports: &[WorkReport], service_id: ServiceId) -> Vec<AccumulateOperand> {
     reports
@@ -669,17 +763,67 @@ async fn accumulate_single_service(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fr_common::workloads::{RefineStats, WorkDigest, WorkExecutionResult};
+    use fr_common::{
+        workloads::{RefineStats, WorkDigest, WorkExecutionResult},
+        Balance,
+    };
+    use fr_state::{
+        test_utils::init_db_and_manager,
+        types::{privileges::PrivilegedServices, AccountMetadata, AuthQueue},
+    };
     use std::error::Error;
 
-    /// Builds a work report with one digest per accumulate gas limit in `digest_gas_limits`.
+    /// Builds a deferred transfer that needs no gas.
+    fn deferred_transfer(to: ServiceId, amount: Balance) -> DeferredTransfer {
+        DeferredTransfer {
+            from: 100,
+            to,
+            credits_supervisor_balance: false,
+            amount,
+            memo: Default::default(),
+            gas_limit: 0,
+        }
+    }
+
+    /// Creates a state manager with services without code, given as `(service_id, supervisor_service_id)` pairs.
+    /// Each service has a regular balance of 100.
+    async fn state_manager_with_services(
+        temp_dir: &tempfile::TempDir,
+        services: &[(ServiceId, ServiceId)],
+    ) -> Result<Arc<StateManager>, Box<dyn Error>> {
+        let created_at = 7;
+        let (_header_db, state_manager) = init_db_and_manager(temp_dir.path().join("db"));
+        state_manager.add_timeslot(Timeslot::new(20)).await?;
+        state_manager.add_auth_queue(AuthQueue::default()).await?;
+        state_manager
+            .add_privileged_services(PrivilegedServices::default())
+            .await?;
+        for &(service_id, supervisor_service_id) in services {
+            state_manager
+                .add_account_metadata(
+                    service_id,
+                    AccountMetadata {
+                        supervisor_service_id,
+                        supervisor_created_at: created_at,
+                        balance: 100,
+                        created_at,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+        }
+        Ok(Arc::new(state_manager))
+    }
+
+    /// Builds a work report with one digest of the service per accumulate gas limit in `digest_gas_limits`.
     fn report_with_digest_gas_limits(
+        service_id: ServiceId,
         digest_gas_limits: &[UnsignedGas],
     ) -> Result<WorkReport, Box<dyn Error>> {
         let digests: Vec<WorkDigest> = digest_gas_limits
             .iter()
             .map(|&accumulate_gas_limit| WorkDigest {
-                service_id: 0,
+                service_id,
                 service_code_hash: Default::default(),
                 payload_hash: Default::default(),
                 accumulate_gas_limit,
@@ -697,15 +841,228 @@ mod tests {
     fn test_max_processable_reports_with_reserved_gas() -> Result<(), Box<dyn Error>> {
         // Reports needing 30, 30 and 40 gas
         let reports = vec![
-            report_with_digest_gas_limits(&[10, 20])?,
-            report_with_digest_gas_limits(&[30])?,
-            report_with_digest_gas_limits(&[40])?,
+            report_with_digest_gas_limits(0, &[10, 20])?,
+            report_with_digest_gas_limits(0, &[30])?,
+            report_with_digest_gas_limits(0, &[40])?,
         ];
         assert_eq!(max_processable_reports(&reports, 100, 0), 3);
         // Reserving 10 gas leaves room for the first two reports only
         assert_eq!(max_processable_reports(&reports, 100, 10), 2);
         // Reserving more gas than the limit leaves room for no report
         assert_eq!(max_processable_reports(&reports, 100, 101), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_partition_deferred_transfers() {
+        // `C` is the junior of `B`, and `B` is the junior of `A`. `D` and `E` supervise each other.
+        const A: ServiceId = 1;
+        const B: ServiceId = 2;
+        const C: ServiceId = 3;
+        const D: ServiceId = 4;
+        const E: ServiceId = 5;
+        const INDEPENDENT: ServiceId = 6;
+        const MISSING: ServiceId = 7;
+        let effective_supervisors = BTreeMap::from([
+            (A, A),
+            (B, A),
+            (C, B),
+            (D, E),
+            (E, D),
+            (INDEPENDENT, INDEPENDENT),
+        ]);
+
+        // Each case has **s**, the destinations of the transfers, and the 0-based indices of those held back
+        for (case, services_accumulating_regardless_of_transfers, destinations, held_back) in [
+            ("no supervisor accumulates", vec![], vec![B, B], vec![]),
+            ("the supervisor is in s", vec![A], vec![B], vec![0]),
+            ("the supervisor is a receiver", vec![], vec![A, B], vec![1]),
+            ("a junior is a receiver", vec![], vec![B, A], vec![1]),
+            // The result of the junior may be discarded, as it has no transfer
+            ("a junior is in s", vec![B], vec![A], vec![]),
+            ("its own supervisor", vec![A], vec![A, A], vec![]),
+            ("the supervisor of its supervisor", vec![A], vec![C], vec![]),
+            // `B` doesn't become a receiver when its transfer is held back
+            ("the supervisor is held back", vec![A], vec![B, C], vec![0]),
+            ("the junior is held back", vec![A], vec![B, A], vec![0]),
+            ("mutual supervisors", vec![], vec![D, E, D], vec![1]),
+            // `D` accumulates anyway, so only the transfers to `E` are held back
+            ("a mutual supervisor is in s", vec![D], vec![E, D], vec![0]),
+            ("missing service", vec![A], vec![MISSING], vec![]),
+            (
+                "the order of both sides",
+                vec![A],
+                vec![B, INDEPENDENT, B, A, INDEPENDENT],
+                vec![0, 2],
+            ),
+        ] {
+            let transfers: Vec<DeferredTransfer> = destinations
+                .into_iter()
+                .zip(0..)
+                .map(|(destination, index)| deferred_transfer(destination, index))
+                .collect();
+            let (expected_held_back_transfers, expected_transfers_to_process) = transfers
+                .iter()
+                .cloned()
+                .partition(|transfer| held_back.contains(&transfer.amount));
+
+            assert_eq!(
+                partition_deferred_transfers(
+                    transfers,
+                    BTreeSet::from_iter(services_accumulating_regardless_of_transfers),
+                    &effective_supervisors
+                ),
+                (expected_transfers_to_process, expected_held_back_transfers),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_next_round_gas_limit_and_transfers() -> Result<(), Box<dyn Error>> {
+        let held_back_transfer = DeferredTransfer {
+            gas_limit: 7,
+            ..deferred_transfer(1, 0)
+        };
+        let new_deferred_transfer = DeferredTransfer {
+            gas_limit: 5,
+            ..deferred_transfer(1, 1)
+        };
+        let service_gas_pairs = [10, 20].map(|gas| AccumulationGasPair { service: 1, gas });
+
+        assert_eq!(
+            next_round_gas_limit_and_transfers(
+                100,
+                &service_gas_pairs,
+                vec![held_back_transfer.clone()],
+                vec![new_deferred_transfer.clone()],
+            )?,
+            (
+                100 + 5 - 30,
+                vec![held_back_transfer, new_deferred_transfer]
+            )
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_accumulate_outer_holds_back_transfers() -> Result<(), Box<dyn Error>> {
+        let supervisor = 1;
+        let junior = 2;
+        let missing_service = 3;
+        let temp_dir = tempfile::tempdir()?;
+        let state_manager = state_manager_with_services(
+            &temp_dir,
+            &[(supervisor, supervisor), (junior, supervisor)],
+        )
+        .await?;
+
+        let supervisor_report = report_with_digest_gas_limits(supervisor, &[0])?;
+        let always_accumulate_supervisor = BTreeMap::from([(supervisor, 0)]);
+        let destinations = vec![junior, supervisor, missing_service, junior];
+        // Each case has the destinations of the transfers, and their 0-based indices in the order of processing
+        for (reports, always_accumulate_services, destinations, processed_order) in [
+            // The supervisor accumulates in the second round, to receive its transfer
+            (
+                vec![],
+                BTreeMap::new(),
+                destinations.clone(),
+                vec![0, 2, 3, 1],
+            ),
+            // The supervisor accumulates in the first round
+            (
+                vec![supervisor_report.clone()],
+                BTreeMap::new(),
+                destinations.clone(),
+                vec![1, 2, 0, 3],
+            ),
+            (
+                vec![],
+                always_accumulate_supervisor.clone(),
+                destinations,
+                vec![1, 2, 0, 3],
+            ),
+            // The first round processes no transfer
+            (
+                vec![supervisor_report],
+                BTreeMap::new(),
+                vec![junior],
+                vec![0],
+            ),
+            (vec![], always_accumulate_supervisor, vec![junior], vec![0]),
+        ] {
+            let transfers: Vec<DeferredTransfer> = destinations
+                .into_iter()
+                .zip(1..)
+                .map(|(destination, amount)| deferred_transfer(destination, amount))
+                .collect();
+
+            let mut result = accumulate_outer(
+                state_manager.clone(),
+                0,
+                transfers.clone(),
+                &reports,
+                &always_accumulate_services,
+            )
+            .await?;
+
+            let expected_processed_transfers: Vec<DeferredTransfer> = processed_order
+                .into_iter()
+                .map(|index: usize| transfers[index].clone())
+                .collect();
+            assert_eq!(result.processed_transfers, expected_processed_transfers);
+            for service_id in [supervisor, junior] {
+                let received_amount: Balance = transfers
+                    .iter()
+                    .filter(|transfer| transfer.to == service_id)
+                    .map(|transfer| transfer.amount)
+                    .sum();
+                assert_eq!(
+                    result
+                        .partial_state_union
+                        .accounts_sandbox
+                        .get_account_metadata(state_manager.clone(), service_id)
+                        .await?
+                        .map(|metadata| metadata.balance),
+                    Some(100 + received_amount),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_accumulate_outer_reserves_gas_of_held_back_transfers(
+    ) -> Result<(), Box<dyn Error>> {
+        let supervisor = 1;
+        let junior = 2;
+        let temp_dir = tempfile::tempdir()?;
+        let state_manager = state_manager_with_services(
+            &temp_dir,
+            &[(supervisor, supervisor), (junior, supervisor)],
+        )
+        .await?;
+
+        let result = accumulate_outer(
+            state_manager,
+            10,
+            vec![DeferredTransfer {
+                gas_limit: 5,
+                ..deferred_transfer(junior, 1)
+            }],
+            &[report_with_digest_gas_limits(supervisor, &[6])?],
+            &BTreeMap::from([(supervisor, 0)]),
+        )
+        .await?;
+
+        // The report has to wait for the transfer, though the supervisor already accumulates in the first round
+        let accumulated_services: Vec<ServiceId> = result
+            .service_gas_pairs
+            .iter()
+            .map(|pair| pair.service)
+            .collect();
+        assert_eq!(accumulated_services, [supervisor, junior, supervisor]);
+        assert_eq!(result.accumulated_reports_count, 1);
         Ok(())
     }
 }
