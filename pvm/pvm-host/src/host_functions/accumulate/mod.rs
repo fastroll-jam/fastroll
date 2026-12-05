@@ -610,6 +610,7 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
         let transfer = DeferredTransfer {
             from: x.accumulate_host,
             to: dest,
+            credits_supervisor_balance: false,
             amount,
             memo,
             gas_limit: transfer_gas_limit,

@@ -2507,6 +2507,7 @@ mod transfer_tests {
             DeferredTransfer {
                 from: self.accumulate_host,
                 to: self.transfer_destination as ServiceId,
+                credits_supervisor_balance: false,
                 amount: self.transfer_amount,
                 memo: TransferMemo::try_from(self.memo.clone()).unwrap(),
                 gas_limit: self.transfer_gas_limit,

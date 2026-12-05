@@ -1240,6 +1240,15 @@ impl OwnedPrivilegePartialState {
     }
 }
 
+/// Token balance of a service account to credit or debit during the accumulation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AccountBalance {
+    /// `b`: The regular balance
+    Regular,
+    /// `x`: The supervisor balance
+    Supervisor,
+}
+
 /// Represents a mutable copy of a subset of the global state used during the accumulation process.
 ///
 /// This provides a sandboxed environment for performing state mutations safely, yielding the final
@@ -1378,11 +1387,16 @@ impl<S: HostStateProvider> AccumulatePartialState<S> {
         service_id: ServiceId,
         amount: Balance,
     ) -> Result<(), PartialStateError> {
-        self.update_account_balance(state_provider, service_id, |balance| {
-            balance
-                .checked_sub(amount)
-                .ok_or(PartialStateError::AccountBalanceUnderflow(service_id))
-        })
+        self.update_account_balance(
+            state_provider,
+            service_id,
+            AccountBalance::Regular,
+            |balance| {
+                balance
+                    .checked_sub(amount)
+                    .ok_or(PartialStateError::AccountBalanceUnderflow(service_id))
+            },
+        )
         .await
     }
 
@@ -1392,34 +1406,41 @@ impl<S: HostStateProvider> AccumulatePartialState<S> {
         service_id: ServiceId,
         amount: Balance,
     ) -> Result<(), PartialStateError> {
-        self.update_account_balance(state_provider, service_id, |balance| {
-            balance
-                .checked_add(amount)
-                .ok_or(PartialStateError::AccountBalanceOverflow(service_id))
-        })
+        self.update_account_balance(
+            state_provider,
+            service_id,
+            AccountBalance::Regular,
+            |balance| {
+                balance
+                    .checked_add(amount)
+                    .ok_or(PartialStateError::AccountBalanceOverflow(service_id))
+            },
+        )
         .await
     }
 
-    /// Adds `amount` to the balance of `service_id`, capping it at `2^64-1` instead of failing.
+    /// Adds `amount` to the `account_balance` of `service_id`, capping it at `2^64-1` instead of failing.
     ///
     /// Note: GP gives no balance when the deferred transfers received in one accumulation take it above `2^64-1`.
     pub async fn saturating_add_account_balance(
         &mut self,
         state_provider: Arc<S>,
         service_id: ServiceId,
+        account_balance: AccountBalance,
         amount: Balance,
     ) -> Result<(), PartialStateError> {
-        self.update_account_balance(state_provider, service_id, |balance| {
+        self.update_account_balance(state_provider, service_id, account_balance, |balance| {
             Ok(balance.saturating_add(amount))
         })
         .await
     }
 
-    /// Replaces the balance of `service_id` with the result of `next_balance` and marks its metadata updated.
+    /// Replaces the `account_balance` of `service_id` with the result of `next_balance` and marks its metadata updated.
     async fn update_account_balance(
         &mut self,
         state_provider: Arc<S>,
         service_id: ServiceId,
+        account_balance: AccountBalance,
         next_balance: impl FnOnce(Balance) -> Result<Balance, PartialStateError>,
     ) -> Result<(), PartialStateError> {
         let account_metadata = self
@@ -1430,7 +1451,11 @@ impl<S: HostStateProvider> AccumulatePartialState<S> {
                 service_id,
             ))?;
 
-        account_metadata.balance = next_balance(account_metadata.balance)?;
+        let balance = match account_balance {
+            AccountBalance::Regular => &mut account_metadata.balance,
+            AccountBalance::Supervisor => &mut account_metadata.supervisor_balance,
+        };
+        *balance = next_balance(*balance)?;
         self.accounts_sandbox
             .mark_account_metadata_updated(state_provider, service_id)
             .await?;
@@ -1590,23 +1615,46 @@ mod tests {
     #[tokio::test]
     async fn test_saturating_add_account_balance() -> Result<(), Box<dyn Error>> {
         let service_id = 1;
-        let state_provider = Arc::new(
-            MockStateManager::builder()
-                .with_empty_account(service_id)
-                .with_balance(service_id, Balance::MAX - 10),
-        );
+        let state_provider = Arc::new(MockStateManager::builder().with_account(
+            service_id,
+            AccountMetadata {
+                balance: Balance::MAX - 10,
+                supervisor_balance: Balance::MAX - 20,
+                ..Default::default()
+            },
+        ));
         let mut partial_state = AccumulatePartialState::default();
 
-        partial_state
-            .saturating_add_account_balance(state_provider.clone(), service_id, 20)
-            .await?;
+        // Each credit leaves the other balance unchanged
+        for (account_balance, amount, expected_balances) in [
+            (
+                AccountBalance::Regular,
+                20,
+                (Balance::MAX, Balance::MAX - 20),
+            ),
+            (
+                AccountBalance::Supervisor,
+                15,
+                (Balance::MAX, Balance::MAX - 5),
+            ),
+            (AccountBalance::Supervisor, 15, (Balance::MAX, Balance::MAX)),
+        ] {
+            partial_state
+                .saturating_add_account_balance(
+                    state_provider.clone(),
+                    service_id,
+                    account_balance,
+                    amount,
+                )
+                .await?;
 
-        let balance = partial_state
-            .accounts_sandbox
-            .get_account_metadata(state_provider, service_id)
-            .await?
-            .map(|metadata| metadata.balance);
-        assert_eq!(balance, Some(Balance::MAX));
+            let balances = partial_state
+                .accounts_sandbox
+                .get_account_metadata(state_provider.clone(), service_id)
+                .await?
+                .map(|metadata| (metadata.balance, metadata.supervisor_balance));
+            assert_eq!(balances, Some(expected_balances));
+        }
         Ok(())
     }
 

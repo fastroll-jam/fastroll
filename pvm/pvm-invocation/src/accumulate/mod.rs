@@ -9,8 +9,8 @@ use fr_common::{
 };
 use fr_pvm_host::{
     context::{
-        partial_state::AccumulatePartialState, AccumulateHostContext, AccumulateHostContextPair,
-        InvocationContext,
+        partial_state::{AccountBalance, AccumulatePartialState},
+        AccumulateHostContext, AccumulateHostContextPair, InvocationContext,
     },
     error::HostCallError::InvalidContext,
 };
@@ -66,17 +66,28 @@ pub struct AccumulateInvocation<S> {
     _phantom: PhantomData<S>,
 }
 impl<S: HostStateProvider> AccumulateInvocation<S> {
-    async fn receive_deferred_transfer(
+    async fn receive_deferred_transfers(
         state_manager: Arc<StateManager>,
         partial_state: &mut AccumulatePartialState<StateManager>,
         accumulate_host: ServiceId,
+        account_balance: AccountBalance,
         recv_amount: Balance,
     ) -> Result<(), PVMInvokeError> {
+        if recv_amount == 0 {
+            return Ok(());
+        }
         // Add the received amount to the partial state of the accumulate host, capped at `2^64-1`.
         partial_state
-            .saturating_add_account_balance(state_manager.clone(), accumulate_host, recv_amount)
+            .saturating_add_account_balance(
+                state_manager,
+                accumulate_host,
+                account_balance,
+                recv_amount,
+            )
             .await?;
-        tracing::debug!("Deferred transfer: s={accumulate_host} received {recv_amount}");
+        tracing::debug!(
+            "Deferred transfers: s={accumulate_host} received {recv_amount} to its {account_balance:?} balance"
+        );
         Ok(())
     }
 
@@ -108,14 +119,22 @@ impl<S: HostStateProvider> AccumulateInvocation<S> {
             return Ok(None);
         }
 
-        // Update accumulate host account's balance to apply deferred transfers, both in the
-        // partial state and the global state cache
-        let recv_amount = args.inputs.deferred_transfers_amount();
-        if recv_amount > 0 {
-            Self::receive_deferred_transfer(
+        // Update the balances of the accumulate host in the partial state to apply deferred transfers
+        for (account_balance, recv_amount) in [
+            (
+                AccountBalance::Regular,
+                args.inputs.regular_balance_credit(),
+            ),
+            (
+                AccountBalance::Supervisor,
+                args.inputs.supervisor_balance_credit(),
+            ),
+        ] {
+            Self::receive_deferred_transfers(
                 state_manager.clone(),
                 &mut partial_state,
                 args.accumulate_host,
+                account_balance,
                 recv_amount,
             )
             .await?;
@@ -242,5 +261,68 @@ impl<S: HostStateProvider> AccumulateInvocation<S> {
                 }))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fr_pvm_types::invoke_args::AccumulateInputs;
+    use fr_state::{test_utils::init_db_and_manager, types::AccountMetadata};
+    use std::error::Error;
+
+    #[tokio::test]
+    async fn test_accumulate_credits_deferred_transfers_without_code() -> Result<(), Box<dyn Error>>
+    {
+        let accumulate_host = 1;
+        let temp_dir = tempfile::tempdir()?;
+        let (_header_db, state_manager) = init_db_and_manager(temp_dir.path().join("db"));
+        let state_manager = Arc::new(state_manager);
+        state_manager
+            .add_account_metadata(
+                accumulate_host,
+                AccountMetadata {
+                    balance: 100,
+                    supervisor_balance: 200,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let transfer_of = |credits_supervisor_balance, amount| DeferredTransfer {
+            from: 2,
+            to: accumulate_host,
+            credits_supervisor_balance,
+            amount,
+            memo: Default::default(),
+            gas_limit: 0,
+        };
+
+        let mut result = AccumulateInvocation::<StateManager>::accumulate(
+            state_manager.clone(),
+            AccumulatePartialState::default(),
+            &AccumulateInvokeArgs {
+                accumulate_host,
+                inputs: AccumulateInputs::new(
+                    vec![
+                        transfer_of(false, 3),
+                        transfer_of(true, 5),
+                        transfer_of(false, 4),
+                    ],
+                    vec![],
+                ),
+                ..Default::default()
+            },
+        )
+        .await?
+        .ok_or("The accumulate host exists")?;
+
+        let balances = result
+            .partial_state
+            .accounts_sandbox
+            .get_account_metadata(state_manager, accumulate_host)
+            .await?
+            .map(|metadata| (metadata.balance, metadata.supervisor_balance));
+        assert_eq!(balances, Some((107, 205)));
+        Ok(())
     }
 }

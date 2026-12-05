@@ -80,6 +80,7 @@ mod accumulate_stats_tests {
         DeferredTransfer {
             from: 0,
             to,
+            credits_supervisor_balance: false,
             amount: 10,
             memo: Default::default(),
             gas_limit: 100,
