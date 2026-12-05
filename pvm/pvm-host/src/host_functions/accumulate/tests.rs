@@ -1,6 +1,6 @@
 use crate::{
     context::{
-        partial_state::{SandboxEntryAccessor, SandboxEntryStatus},
+        partial_state::{AccountBalance, SandboxEntryAccessor, SandboxEntryStatus},
         InvocationContext,
     },
     host_functions::{
@@ -2919,7 +2919,7 @@ mod eject_tests {
     use super::*;
 
     const ACCUMULATE_HOST: ServiceId = 1;
-    const CURR_TIMESLOT_INDEX: TimeslotIndex = 10;
+    const CURR_TIMESLOT_INDEX: TimeslotIndex = 20_000;
 
     struct EjectTestFixture {
         ejected_service_reg: RegValue,
@@ -3018,6 +3018,41 @@ mod eject_tests {
         )
     }
 
+    /// Modifies the ejected service 2 without a change of its account, by an immediate transfer of 0.
+    async fn transfer_nothing_to_ejected_service(
+        state_provider: Arc<MockStateManager>,
+        context: &mut InvocationContext<MockStateManager>,
+    ) -> Result<(), Box<dyn Error>> {
+        let vm = VMStateBuilder::builder()
+            .with_gas_counter(100_000)
+            .with_reg(7, RegValue::MAX)
+            .with_reg(8, 2u64)
+            .build();
+        let res =
+            AccumulateHostFunction::<MockStateManager>::host_transfer(&vm, state_provider, context)
+                .await?;
+        assert_eq!(
+            res,
+            HostCallResult::continue_with_return_code_and_gas(
+                HostCallReturnCode::OK,
+                TRANSFER_BASE_GAS
+            )
+        );
+        Ok(())
+    }
+
+    /// Asserts that the partial state holds the removal of `service_id`, which the state commit applies.
+    fn assert_removed(context: &InvocationContext<MockStateManager>, service_id: ServiceId) {
+        let status = context
+            .get_accumulate_x()
+            .unwrap()
+            .partial_state
+            .accounts_sandbox
+            .get(&service_id)
+            .map(|sandbox| sandbox.metadata.status());
+        assert_eq!(status, Some(&SandboxEntryStatus::Removed));
+    }
+
     /// Returns the regular and supervisor balances of the accumulate host.
     async fn accumulate_host_balances(
         state_provider: Arc<MockStateManager>,
@@ -3047,20 +3082,180 @@ mod eject_tests {
             (100 + 150 + 60, 7)
         );
         assert_modified_services(&context, &[fixture.ejected_service, ACCUMULATE_HOST]);
-        let x = context.get_mut_accumulate_x().unwrap();
-        let ejected_sandbox = x
-            .partial_state
-            .accounts_sandbox
-            .get_account_sandbox(state_provider.clone(), fixture.ejected_service)
-            .await?
-            .expect("The removal must be kept in the partial state");
-        assert!(ejected_sandbox.is_ejected().await);
+        assert_removed(&context, fixture.ejected_service);
 
         // The ejected service no longer exists
         let res = fixture.eject(state_provider, &mut context).await?;
         assert_eq!(
             res,
             HostCallResult::continue_with_return_code_and_gas(HostCallReturnCode::WHO, EJECT_GAS)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_eject_service_modified_in_same_invocation() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        let fixture = EjectTestFixture::default();
+        let state_provider = Arc::new(fixture.prepare_state_provider());
+        let mut context = prepare_invocation_context(state_provider.clone()).await?;
+
+        transfer_nothing_to_ejected_service(state_provider.clone(), &mut context).await?;
+        fixture.eject(state_provider.clone(), &mut context).await?;
+
+        assert_removed(&context, fixture.ejected_service);
+        assert_eq!(
+            accumulate_host_balances(state_provider, &mut context).await?,
+            (100 + 150 + 60, 7)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_eject_service_modified_in_earlier_round() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        let fixture = EjectTestFixture::default();
+        let state_provider = Arc::new(fixture.prepare_state_provider());
+        let mut context = prepare_invocation_context(state_provider.clone()).await?;
+        // The ejected service receives a deferred transfer in an earlier round of the block
+        context
+            .get_mut_accumulate_x()
+            .unwrap()
+            .partial_state
+            .saturating_add_account_balance(
+                state_provider.clone(),
+                fixture.ejected_service,
+                AccountBalance::Regular,
+                5,
+            )
+            .await?;
+
+        fixture.eject(state_provider.clone(), &mut context).await?;
+
+        assert_removed(&context, fixture.ejected_service);
+        assert_eq!(
+            accumulate_host_balances(state_provider, &mut context).await?,
+            (100 + 155 + 60, 7)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_eject_zombie_after_forget() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        // The only item of the ejected service is an expired request, for a preimage that its state still holds
+        let preimage_hash = Hash32::from_hex("0xffff")?;
+        let preimage_size = 100;
+        let lookups_key = (preimage_hash.clone(), preimage_size);
+        let fixture = EjectTestFixture::with_ejected_account(|account| {
+            account.items_footprint = 2;
+            account.octets_footprint = 81 + u64::from(preimage_size);
+        });
+        let state_provider = Arc::new(
+            fixture
+                .prepare_state_provider()
+                .with_preimages_entry(
+                    fixture.ejected_service,
+                    preimage_hash.clone(),
+                    AccountPreimagesEntry::new(Octets::from_vec(vec![0; preimage_size as usize])),
+                )
+                .with_lookups_entry(
+                    fixture.ejected_service,
+                    lookups_key.clone(),
+                    AccountLookupsEntry::new(AccountLookupsEntryTimeslots::try_from(vec![
+                        Timeslot::new(0),
+                        Timeslot::new(10),
+                    ])?),
+                ),
+        );
+        let mut context = prepare_invocation_context(state_provider.clone()).await?;
+        let hash_offset = (INIT_ZONE_SIZE + PAGE_SIZE) as MemAddress;
+        let vm = VMStateBuilder::builder()
+            .with_gas_counter(100_000)
+            .with_reg(7, fixture.ejected_service)
+            .with_reg(8, hash_offset)
+            .with_reg(9, preimage_size)
+            .with_mem_data(hash_offset, preimage_hash.as_slice())?
+            .with_mem_readable_range(hash_offset..hash_offset + HASH_SIZE as MemAddress)?
+            .build();
+
+        AccumulateHostFunction::<MockStateManager>::host_forget(
+            &vm,
+            state_provider.clone(),
+            &mut context,
+            CURR_TIMESLOT_INDEX,
+        )
+        .await?;
+        fixture.eject(state_provider, &mut context).await?;
+
+        assert_removed(&context, fixture.ejected_service);
+        // The state commit also removes the request and its preimage
+        let ejected_sandbox = &context
+            .get_accumulate_x()
+            .unwrap()
+            .partial_state
+            .accounts_sandbox[&fixture.ejected_service];
+        assert_eq!(
+            ejected_sandbox.lookups[&lookups_key].status(),
+            &SandboxEntryStatus::Removed
+        );
+        assert_eq!(
+            ejected_sandbox.preimages[&preimage_hash].status(),
+            &SandboxEntryStatus::Removed
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_eject_modified_service_and_recreate() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        let fixture = EjectTestFixture::default();
+        let state_provider = Arc::new(fixture.prepare_state_provider());
+        let mut context = InvocationContextBuilder::accumulate_context_builder_default(
+            state_provider.clone(),
+            ACCUMULATE_HOST,
+        )
+        .await?
+        .with_registrar_service(ACCUMULATE_HOST)
+        .build();
+        // All parameters of the new account are 0
+        let params_offset = (INIT_ZONE_SIZE + PAGE_SIZE) as MemAddress;
+        let vm = VMStateBuilder::builder()
+            .with_gas_counter(100_000)
+            .with_reg(7, RegValue::MAX)
+            .with_reg(8, fixture.ejected_service)
+            .with_reg(10, params_offset)
+            .with_empty_mem()
+            .with_mem_readable_range(params_offset..params_offset + 60)?
+            .build();
+
+        transfer_nothing_to_ejected_service(state_provider.clone(), &mut context).await?;
+        fixture.eject(state_provider.clone(), &mut context).await?;
+        let res = AccumulateHostFunction::<MockStateManager>::host_new(
+            &vm,
+            state_provider.clone(),
+            &mut context,
+            CURR_TIMESLOT_INDEX,
+        )
+        .await?;
+
+        assert_eq!(res.vm_change.r7_write, Some(fixture.ejected_service.into()));
+        let recreated_sandbox = &context
+            .get_accumulate_x()
+            .unwrap()
+            .partial_state
+            .accounts_sandbox[&fixture.ejected_service];
+        // The new account replaces the ejected one, which is in the prior state
+        assert_eq!(
+            recreated_sandbox.metadata.status(),
+            &SandboxEntryStatus::Updated
+        );
+        assert_eq!(
+            recreated_sandbox
+                .metadata
+                .as_ref()
+                .map(|metadata| metadata.created_at),
+            Some(CURR_TIMESLOT_INDEX)
         );
         Ok(())
     }

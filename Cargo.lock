@@ -1227,6 +1227,7 @@ dependencies = [
  "fr-extrinsics",
  "fr-limited-vec",
  "fr-merkle",
+ "fr-pvm-host",
  "fr-pvm-invocation",
  "fr-pvm-types",
  "fr-state",

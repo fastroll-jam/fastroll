@@ -96,7 +96,7 @@ where
     T: AccountPartialState + Clone,
 {
     entry: SandboxEntry<T>,
-    pub clean_snapshot: Option<T>,
+    clean_snapshot: Option<T>,
 }
 
 impl<T> SandboxEntryAccessor<T> for SandboxEntryVersioned<T>
@@ -164,11 +164,18 @@ where
         }
     }
 
+    /// Marks an entry of the global state as removed.
+    /// An `Added` entry is not in the global state, so it must be dropped from the sandbox instead.
     pub fn mark_removed(&mut self) {
         if self.entry.status != SandboxEntryStatus::Removed {
             self.entry.value = None;
             self.entry.status = SandboxEntryStatus::Removed;
         }
+    }
+
+    /// Replaces a removed entry with `entry`, which updates the one that the global state still holds.
+    pub fn replace_removed(&mut self, entry: T) {
+        self.entry = SandboxEntry::new_updated(entry);
     }
 }
 
@@ -418,24 +425,6 @@ impl<S: HostStateProvider> AccountsSandboxMap<S> {
         }))
     }
 
-    async fn get_account_metadata_clean(
-        &mut self,
-        state_provider: Arc<S>,
-        service_id: ServiceId,
-    ) -> Result<Option<AccountMetadata>, PartialStateError> {
-        let sandbox =
-            if let Some(sandbox) = self.get_account_sandbox(state_provider, service_id).await? {
-                sandbox
-            } else {
-                return Ok(None);
-            };
-        if let SandboxEntryStatus::Clean = sandbox.metadata.entry.status {
-            Ok(sandbox.metadata.entry.value.clone())
-        } else {
-            Ok(sandbox.metadata.clean_snapshot.clone())
-        }
-    }
-
     pub async fn mark_account_metadata_updated(
         &mut self,
         state_provider: Arc<S>,
@@ -446,20 +435,6 @@ impl<S: HostStateProvider> AccountsSandboxMap<S> {
             .await?
         {
             sandbox.metadata.mark_updated();
-        }
-        Ok(())
-    }
-
-    pub async fn mark_account_metadata_removed(
-        &mut self,
-        state_provider: Arc<S>,
-        service_id: ServiceId,
-    ) -> Result<(), PartialStateError> {
-        if let Some(sandbox) = self
-            .get_mut_account_sandbox(state_provider, service_id)
-            .await?
-        {
-            sandbox.metadata.mark_removed();
         }
         Ok(())
     }
@@ -1054,37 +1029,6 @@ impl<S: HostStateProvider> AccountsSandboxMap<S> {
         state_provider: Arc<S>,
         service_id: ServiceId,
     ) -> Result<(), PartialStateError> {
-        // Lookup the account metadata entry from both the sandbox and the global state.
-        //
-        // In order for the entry to be safely removed, state entry with the given state key
-        // must exist either in the sandbox or the global state.
-        if self
-            .get_account_metadata(state_provider.clone(), service_id)
-            .await?
-            .is_none()
-        {
-            // Attempted to remove an entry not found in either the sandbox or the global state
-            unreachable!("Account being ejected not found from the global state; this case should be handled by the host function");
-        }
-
-        // Lookup the state entry from the global state (or clean snapshot) to determine the final entry status.
-        //
-        // If the entry exists in the global state (or clean snapshot), the new entry should be
-        // marked as `Remove`d, since the operation is effectively attempting to mark the entry as
-        // removed in the sandbox.
-        // Otherwise, the entry should be removed from the sandbox since the operation is removing
-        // entry that is added during the accumulation, only existing in the sandbox.
-        let Some(clean) = self
-            .get_account_metadata_clean(state_provider.clone(), service_id)
-            .await?
-        else {
-            // Removing account metadata entry that only exists in the sandbox.
-            self.remove(&service_id);
-            return Ok(());
-        };
-
-        // Entry with the key already exists in the global state
-        let entry = SandboxEntryVersioned::new_removed(clean);
         let sandbox = self
             .get_mut_account_sandbox(state_provider, service_id)
             .await?
@@ -1092,7 +1036,13 @@ impl<S: HostStateProvider> AccountsSandboxMap<S> {
                 service_id,
             ))?;
 
-        sandbox.metadata = entry;
+        // The status decides, since only an `Added` account is missing from the global state.
+        // Any other account is marked as removed, whether or not it was modified earlier in the block.
+        if matches!(sandbox.metadata.status(), SandboxEntryStatus::Added) {
+            self.remove(&service_id);
+        } else {
+            sandbox.metadata.mark_removed();
+        }
         Ok(())
     }
 }
@@ -1670,7 +1620,7 @@ mod tests {
 
         // The partial state no longer holds the supervisor
         accounts_sandbox
-            .mark_account_metadata_removed(state_provider.clone(), supervisor)
+            .eject_account(state_provider.clone(), supervisor)
             .await?;
         assert_eq!(
             accounts_sandbox
@@ -1678,6 +1628,31 @@ mod tests {
                 .await?,
             Some(junior)
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_eject_account_added_in_same_block() -> Result<(), Box<dyn Error>> {
+        let service_id = 1;
+        let state_provider = Arc::new(MockStateManager::builder());
+        let mut accounts_sandbox = AccountsSandboxMap::default();
+        accounts_sandbox.insert(
+            service_id,
+            AccountSandbox {
+                metadata: SandboxEntryVersioned::new_added(AccountMetadata::default()),
+                storage: HashMap::new(),
+                preimages: HashMap::new(),
+                lookups: HashMap::new(),
+                _phantom: PhantomData,
+            },
+        );
+
+        accounts_sandbox
+            .eject_account(state_provider, service_id)
+            .await?;
+
+        // No removal is left for the state commit, since the global state never held the account
+        assert!(!accounts_sandbox.contains_key(&service_id));
         Ok(())
     }
 

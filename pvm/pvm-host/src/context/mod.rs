@@ -416,26 +416,14 @@ impl<S: HostStateProvider> AccumulateHostContext<S> {
             last_accumulate_at: new_account_fields.last_accumulate_at,
             parent_service_id: new_account_fields.parent_service_id,
         };
-        // An id ejected in an earlier round of this block is still in the prior state.
+        // An id ejected earlier in this block is still in the prior state.
         // The new account replaces it there and keeps the removals of the ejected account's items.
-        let ejected_account = match self.partial_state.accounts_sandbox.remove(&new_service_id) {
-            Some(account) if account.is_ejected().await => Some(account),
-            _ => None,
-        };
-        let new_account = match ejected_account {
-            Some(ejected_account) => AccountSandbox {
-                metadata: match ejected_account.metadata.clean_snapshot {
-                    Some(ejected_metadata) => {
-                        SandboxEntryVersioned::new_updated(new_metadata, ejected_metadata)
-                    }
-                    None => SandboxEntryVersioned::new_added(new_metadata),
-                },
-                storage: ejected_account.storage,
-                preimages: ejected_account.preimages,
-                lookups: ejected_account.lookups,
-                _phantom: PhantomData,
-            },
-            None => AccountSandbox {
+        let new_account = match self.partial_state.accounts_sandbox.remove(&new_service_id) {
+            Some(mut ejected_account) if ejected_account.is_ejected().await => {
+                ejected_account.metadata.replace_removed(new_metadata);
+                ejected_account
+            }
+            _ => AccountSandbox {
                 metadata: SandboxEntryVersioned::new_added(new_metadata),
                 storage: HashMap::new(),
                 preimages: HashMap::new(),

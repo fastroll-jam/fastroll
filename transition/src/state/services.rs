@@ -515,3 +515,185 @@ pub async fn transition_services_integrate_preimages(
 
     Ok(account_state_changes)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fr_common::{CodeHash, EntropyHash, LookupsKey};
+    use fr_pvm_host::context::{
+        partial_state::AccumulatePartialState, AccumulateHostContext, NewAccountFields,
+    };
+    use fr_pvm_types::invoke_args::AccumulateInvokeArgs;
+    use fr_state::{
+        test_utils::init_db_and_manager,
+        types::{
+            AccountLookupsEntry, AccountMetadata, AccountStorageUsageDelta, StorageUsageDelta,
+        },
+    };
+    use std::{collections::BTreeSet, error::Error};
+    use tempfile::{tempdir, TempDir};
+
+    const ACCUMULATE_HOST: ServiceId = 1;
+    const EJECTED_SERVICE: ServiceId = 2;
+
+    fn code_lookups_key() -> LookupsKey {
+        (CodeHash::new([0xab; 32]), 100)
+    }
+
+    fn other_lookups_key() -> LookupsKey {
+        (CodeHash::new([0xcd; 32]), 100)
+    }
+
+    /// Creates a state manager whose state holds the accumulate host, and the service to eject with two requests, one of them for its code.
+    async fn state_manager_with_service_to_eject(
+        temp_dir: &TempDir,
+    ) -> Result<Arc<StateManager>, Box<dyn Error>> {
+        let (_header_db, state_manager) = init_db_and_manager(temp_dir.path().join("db"));
+        state_manager
+            .add_account_metadata(ACCUMULATE_HOST, AccountMetadata::default())
+            .await?;
+        state_manager
+            .add_account_metadata(
+                EJECTED_SERVICE,
+                AccountMetadata {
+                    items_footprint: 4,
+                    octets_footprint: 362,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        for lookups_key in [code_lookups_key(), other_lookups_key()] {
+            state_manager
+                .add_account_lookups_entry(
+                    EJECTED_SERVICE,
+                    lookups_key,
+                    AccountLookupsEntry::default(),
+                )
+                .await?;
+        }
+        state_manager.commit_dirty_cache().await?;
+        Ok(Arc::new(state_manager))
+    }
+
+    /// Creates an accumulate context that has removed the requests of the service to eject, and then ejected the service.
+    async fn context_after_forget_and_eject(
+        state_manager: Arc<StateManager>,
+    ) -> Result<AccumulateHostContext<StateManager>, Box<dyn Error>> {
+        let mut context = AccumulateHostContext::new(
+            state_manager.clone(),
+            AccumulatePartialState::default(),
+            BTreeSet::new(),
+            ACCUMULATE_HOST,
+            EntropyHash::default(),
+            0,
+            AccumulateInvokeArgs::default(),
+        )
+        .await?;
+        let accounts_sandbox = &mut context.partial_state.accounts_sandbox;
+        for lookups_key in [code_lookups_key(), other_lookups_key()] {
+            accounts_sandbox
+                .remove_account_lookups_entry(state_manager.clone(), EJECTED_SERVICE, lookups_key)
+                .await?;
+        }
+        accounts_sandbox
+            .update_account_footprints(
+                state_manager.clone(),
+                EJECTED_SERVICE,
+                AccountStorageUsageDelta {
+                    lookups_delta: StorageUsageDelta::new(-2, -200),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        accounts_sandbox
+            .eject_account(state_manager, EJECTED_SERVICE)
+            .await?;
+        Ok(context)
+    }
+
+    /// Commits the service accounts of the context to the state.
+    async fn commit_service_accounts(
+        state_manager: Arc<StateManager>,
+        mut context: AccumulateHostContext<StateManager>,
+    ) -> Result<(), Box<dyn Error>> {
+        for (&service_id, sandbox) in context.partial_state.accounts_sandbox.iter_mut() {
+            transition_service_account(state_manager.clone(), service_id, sandbox).await?;
+        }
+        state_manager.commit_dirty_cache().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_transition_ejected_service_modified_in_same_block() -> Result<(), Box<dyn Error>>
+    {
+        let temp_dir = tempdir()?;
+        let state_manager = state_manager_with_service_to_eject(&temp_dir).await?;
+
+        let context = context_after_forget_and_eject(state_manager.clone()).await?;
+        commit_service_accounts(state_manager.clone(), context).await?;
+
+        assert_eq!(
+            state_manager.get_account_metadata(EJECTED_SERVICE).await?,
+            None
+        );
+        for lookups_key in [code_lookups_key(), other_lookups_key()] {
+            assert_eq!(
+                state_manager
+                    .get_account_lookups_entry(EJECTED_SERVICE, &lookups_key)
+                    .await?,
+                None
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_transition_ejected_service_modified_and_recreated_in_same_block(
+    ) -> Result<(), Box<dyn Error>> {
+        let temp_dir = tempdir()?;
+        let state_manager = state_manager_with_service_to_eject(&temp_dir).await?;
+
+        let mut context = context_after_forget_and_eject(state_manager.clone()).await?;
+        context
+            .add_new_special_account(
+                state_manager.clone(),
+                NewAccountFields {
+                    code_hash: code_lookups_key().0,
+                    supervisor_service_id: ACCUMULATE_HOST,
+                    supervisor_created_at: 0,
+                    balance: 301,
+                    supervisor_balance: 0,
+                    gas_limit_accumulate: 0,
+                    gas_limit_on_transfer: 0,
+                    code_lookups_key: code_lookups_key(),
+                    gratis_storage_offset: 0,
+                    created_at: 7,
+                    last_accumulate_at: 0,
+                    parent_service_id: ACCUMULATE_HOST,
+                },
+                EJECTED_SERVICE,
+            )
+            .await?;
+        commit_service_accounts(state_manager.clone(), context).await?;
+
+        let recreated_account = state_manager.get_account_metadata(EJECTED_SERVICE).await?;
+        assert_eq!(
+            recreated_account.map(|metadata| (metadata.created_at, metadata.balance)),
+            Some((7, 301))
+        );
+        assert_eq!(
+            state_manager
+                .get_account_lookups_entry(EJECTED_SERVICE, &code_lookups_key())
+                .await?,
+            Some(AccountLookupsEntry::default())
+        );
+        // The re-created service does not inherit the other request
+        assert_eq!(
+            state_manager
+                .get_account_lookups_entry(EJECTED_SERVICE, &other_lookups_key())
+                .await?,
+            None
+        );
+        Ok(())
+    }
+}
