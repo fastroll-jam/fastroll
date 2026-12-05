@@ -1413,6 +1413,62 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
         );
         continue_ok!(gas)
     }
+
+    /// Designates a new supervisor of the specified service account, which may also be the service itself.
+    /// Only the effective supervisor of the service may do so.
+    pub async fn host_supervisor(
+        vm: &VMState,
+        state_provider: Arc<S>,
+        context: &mut InvocationContext<S>,
+    ) -> Result<HostCallResult, HostCallError> {
+        tracing::debug!("Hostcall invoked: SUPERVISOR");
+        let gas = SUPERVISOR_GAS;
+        check_out_of_gas!(vm.gas_counter, gas);
+        let x = get_mut_accumulate_x!(context);
+        let accounts_sandbox = &mut x.partial_state.accounts_sandbox;
+
+        // --- Check Service and New Supervisor (Err: WHO)
+
+        let Some(service_id) = read_reg_as_service_id_or_caller(vm, 7, x.accumulate_host) else {
+            continue_who!(gas)
+        };
+        let Some(new_supervisor) = read_reg_as_service_id_or_caller(vm, 8, x.accumulate_host)
+        else {
+            continue_who!(gas)
+        };
+        let Some(effective_supervisor) = accounts_sandbox
+            .effective_supervisor(state_provider.clone(), service_id)
+            .await?
+        else {
+            continue_who!(gas)
+        };
+        let Some(new_supervisor_metadata) = accounts_sandbox
+            .get_account_metadata(state_provider.clone(), new_supervisor)
+            .await?
+        else {
+            continue_who!(gas)
+        };
+        let new_supervisor_created_at = new_supervisor_metadata.created_at;
+
+        // --- Check Privilege (Err: HUH)
+
+        if x.accumulate_host != effective_supervisor {
+            continue_huh!(gas)
+        }
+
+        // --- OK
+
+        x.assign_new_supervisor(
+            state_provider,
+            service_id,
+            new_supervisor,
+            new_supervisor_created_at,
+        )
+        .await?;
+        x.modified_service_ids.insert(service_id);
+        tracing::debug!("SUPERVISOR s={service_id} new_supervisor={new_supervisor}");
+        continue_ok!(gas)
+    }
 }
 
 /// Reads register `index` as a preimage length, or `None` for a length above `MAX_PREIMAGE_LENGTH`.

@@ -455,6 +455,31 @@ impl<S: HostStateProvider> AccumulateHostContext<S> {
         Ok(new_service_id)
     }
 
+    /// Used by `SUPERVISOR` host call
+    pub async fn assign_new_supervisor(
+        &mut self,
+        state_provider: Arc<S>,
+        service_id: ServiceId,
+        supervisor_service_id: ServiceId,
+        supervisor_created_at: TimeslotIndex,
+    ) -> Result<(), HostCallError> {
+        let metadata = self
+            .partial_state
+            .accounts_sandbox
+            .get_mut_account_metadata(state_provider.clone(), service_id)
+            .await?
+            .ok_or(HostCallError::AccountNotFound(service_id))?;
+
+        metadata.supervisor_service_id = supervisor_service_id;
+        metadata.supervisor_created_at = supervisor_created_at;
+
+        self.partial_state
+            .accounts_sandbox
+            .mark_account_metadata_updated(state_provider, service_id)
+            .await?;
+        Ok(())
+    }
+
     /// Used by `UPGRADE` host call
     pub async fn upgrade_account(
         &mut self,

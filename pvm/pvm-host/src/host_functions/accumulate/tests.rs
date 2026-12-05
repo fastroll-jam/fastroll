@@ -5758,3 +5758,248 @@ mod provide_tests {
         Ok(())
     }
 }
+
+mod supervisor_tests {
+    use super::*;
+
+    const ACCUMULATE_HOST: ServiceId = 1;
+    const JUNIOR: ServiceId = 2;
+    const NEW_SUPERVISOR: ServiceId = 3;
+    const NEW_SUPERVISOR_CREATED_AT: TimeslotIndex = 8;
+
+    struct SupervisorTestFixture {
+        service_id_reg: RegValue,
+        new_supervisor_reg: RegValue,
+        accumulate_host_supervisor: ServiceId,
+        junior_supervisor: ServiceId,
+    }
+
+    impl Default for SupervisorTestFixture {
+        fn default() -> Self {
+            Self {
+                service_id_reg: JUNIOR.into(),
+                new_supervisor_reg: NEW_SUPERVISOR.into(),
+                accumulate_host_supervisor: ACCUMULATE_HOST,
+                junior_supervisor: ACCUMULATE_HOST,
+            }
+        }
+    }
+
+    impl SupervisorTestFixture {
+        fn created_at_of(service_id: ServiceId) -> TimeslotIndex {
+            match service_id {
+                ACCUMULATE_HOST => 5,
+                NEW_SUPERVISOR => NEW_SUPERVISOR_CREATED_AT,
+                _ => 0,
+            }
+        }
+
+        fn prepare_state_provider(&self) -> MockStateManager {
+            let account_of = |service_id, supervisor_service_id| AccountMetadata {
+                supervisor_service_id,
+                supervisor_created_at: Self::created_at_of(supervisor_service_id),
+                created_at: Self::created_at_of(service_id),
+                ..Default::default()
+            };
+            MockStateManager::builder()
+                .with_account(
+                    ACCUMULATE_HOST,
+                    account_of(ACCUMULATE_HOST, self.accumulate_host_supervisor),
+                )
+                .with_account(JUNIOR, account_of(JUNIOR, self.junior_supervisor))
+                .with_account(NEW_SUPERVISOR, account_of(NEW_SUPERVISOR, NEW_SUPERVISOR))
+        }
+
+        async fn designate_supervisor(
+            &self,
+            state_provider: Arc<MockStateManager>,
+            context: &mut InvocationContext<MockStateManager>,
+        ) -> Result<HostCallResult, Box<dyn Error>> {
+            let vm = VMStateBuilder::builder()
+                .with_gas_counter(100_000)
+                .with_reg(7, self.service_id_reg)
+                .with_reg(8, self.new_supervisor_reg)
+                .build();
+            Ok(AccumulateHostFunction::<MockStateManager>::host_supervisor(
+                &vm,
+                state_provider,
+                context,
+            )
+            .await?)
+        }
+
+        /// Asserts that `supervisor` gives `return_code` and changes nothing.
+        async fn assert_rejected(
+            &self,
+            return_code: HostCallReturnCode,
+        ) -> Result<(), Box<dyn Error>> {
+            let state_provider = Arc::new(self.prepare_state_provider());
+            let mut context = prepare_invocation_context(state_provider.clone()).await?;
+
+            let res = self
+                .designate_supervisor(state_provider, &mut context)
+                .await?;
+
+            assert_eq!(
+                res,
+                HostCallResult::continue_with_return_code_and_gas(return_code, SUPERVISOR_GAS)
+            );
+            assert_modified_services(&context, &[]);
+            for service_id in [ACCUMULATE_HOST, JUNIOR] {
+                assert_account_sandbox_clean(&context, service_id);
+            }
+            Ok(())
+        }
+
+        /// Asserts that `supervisor` records the supervisor `u` and its creation timeslot `d` for `service_id`.
+        async fn assert_designated(
+            &self,
+            service_id: ServiceId,
+            new_supervisor: ServiceId,
+        ) -> Result<(), Box<dyn Error>> {
+            let state_provider = Arc::new(self.prepare_state_provider());
+            let mut context = prepare_invocation_context(state_provider.clone()).await?;
+
+            let res = self
+                .designate_supervisor(state_provider.clone(), &mut context)
+                .await?;
+
+            assert_eq!(
+                res,
+                HostCallResult::continue_with_return_code_and_gas(
+                    HostCallReturnCode::OK,
+                    SUPERVISOR_GAS
+                )
+            );
+            assert_modified_services(&context, &[service_id]);
+            let account_sandbox = context
+                .get_mut_accumulate_x()
+                .unwrap()
+                .partial_state
+                .accounts_sandbox
+                .get_account_sandbox(state_provider, service_id)
+                .await?
+                .expect("Service must exist in the partial state");
+            assert_eq!(
+                account_sandbox.metadata.status(),
+                &SandboxEntryStatus::Updated
+            );
+            assert_eq!(
+                account_sandbox.metadata.as_ref().map(|metadata| (
+                    metadata.supervisor_service_id,
+                    metadata.supervisor_created_at
+                )),
+                Some((new_supervisor, Self::created_at_of(new_supervisor)))
+            );
+            Ok(())
+        }
+    }
+
+    async fn prepare_invocation_context(
+        state_provider: Arc<MockStateManager>,
+    ) -> Result<InvocationContext<MockStateManager>, Box<dyn Error>> {
+        Ok(
+            InvocationContextBuilder::accumulate_context_builder_default(
+                state_provider,
+                ACCUMULATE_HOST,
+            )
+            .await?
+            .build(),
+        )
+    }
+
+    #[tokio::test]
+    async fn test_supervisor_of_junior() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        SupervisorTestFixture::default()
+            .assert_designated(JUNIOR, NEW_SUPERVISOR)
+            .await?;
+        // `2^64 - 1` names the accumulate host. The junior keeps its supervisor, but is still modified.
+        SupervisorTestFixture {
+            new_supervisor_reg: RegValue::MAX,
+            ..Default::default()
+        }
+        .assert_designated(JUNIOR, ACCUMULATE_HOST)
+        .await?;
+        // Releases the junior
+        SupervisorTestFixture {
+            new_supervisor_reg: JUNIOR.into(),
+            ..Default::default()
+        }
+        .assert_designated(JUNIOR, JUNIOR)
+        .await
+    }
+
+    #[tokio::test]
+    async fn test_supervisor_of_accumulate_host() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        let fixture_of = |accumulate_host_supervisor| SupervisorTestFixture {
+            service_id_reg: RegValue::MAX,
+            accumulate_host_supervisor,
+            ..Default::default()
+        };
+        fixture_of(ACCUMULATE_HOST)
+            .assert_designated(ACCUMULATE_HOST, NEW_SUPERVISOR)
+            .await?;
+        // A service under another supervisor may not change it
+        fixture_of(NEW_SUPERVISOR)
+            .assert_rejected(HostCallReturnCode::HUH)
+            .await
+    }
+
+    #[tokio::test]
+    async fn test_supervisor_loses_rights_after_designation() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        let fixture = SupervisorTestFixture::default();
+        let state_provider = Arc::new(fixture.prepare_state_provider());
+        let mut context = prepare_invocation_context(state_provider.clone()).await?;
+
+        for expected_return_code in [HostCallReturnCode::OK, HostCallReturnCode::HUH] {
+            let res = fixture
+                .designate_supervisor(state_provider.clone(), &mut context)
+                .await?;
+            assert_eq!(
+                res,
+                HostCallResult::continue_with_return_code_and_gas(
+                    expected_return_code,
+                    SUPERVISOR_GAS
+                )
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_supervisor_service_not_found() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        // No service has the id 4, and `2^32 + 2` names no service even though service 2 exists
+        for missing_service_reg in [4, (1 << 32) + 2] {
+            SupervisorTestFixture {
+                service_id_reg: missing_service_reg,
+                ..Default::default()
+            }
+            .assert_rejected(HostCallReturnCode::WHO)
+            .await?;
+            SupervisorTestFixture {
+                new_supervisor_reg: missing_service_reg,
+                // `HUH` follows `WHO`
+                junior_supervisor: JUNIOR,
+                ..Default::default()
+            }
+            .assert_rejected(HostCallReturnCode::WHO)
+            .await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_supervisor_by_other_service_returns_huh() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        SupervisorTestFixture {
+            junior_supervisor: JUNIOR,
+            ..Default::default()
+        }
+        .assert_rejected(HostCallReturnCode::HUH)
+        .await
+    }
+}

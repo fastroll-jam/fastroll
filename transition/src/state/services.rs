@@ -84,6 +84,7 @@ pub struct AccumulateSummary {
 /// ### Service Accounts
 /// - `host_write`
 /// - `host_new`
+/// - `host_supervisor`
 /// - `host_upgrade`
 /// - `host_transfer`
 /// - `host_eject`
