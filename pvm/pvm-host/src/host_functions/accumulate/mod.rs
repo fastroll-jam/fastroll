@@ -416,6 +416,7 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
         let accumulator_metadata = x.get_accumulator_metadata(state_provider.clone()).await?;
         let accumulator_balance = accumulator_metadata.balance();
         let accumulator_threshold_balance = accumulator_metadata.threshold_balance();
+        let accumulator_created_at = accumulator_metadata.created_at;
 
         if accumulator_balance.saturating_sub(accumulator_threshold_balance)
             < new_account_threshold_balance
@@ -451,7 +452,10 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
         let gas_limit_m = vm.read_reg(10);
         let new_account_fields = NewAccountFields {
             code_hash: code_hash.clone(),
+            supervisor_service_id: x.accumulate_host,
+            supervisor_created_at: accumulator_created_at,
             balance: new_account_threshold_balance,
+            supervisor_balance: 0,
             gas_limit_accumulate: gas_limit_g,
             gas_limit_on_transfer: gas_limit_m,
             code_lookups_key: (code_hash, code_lookup_len),

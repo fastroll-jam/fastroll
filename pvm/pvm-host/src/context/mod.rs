@@ -153,7 +153,10 @@ impl<S: HostStateProvider> AccumulateHostContextPair<S> {
 
 pub struct NewAccountFields {
     pub code_hash: CodeHash,
+    pub supervisor_service_id: ServiceId,
+    pub supervisor_created_at: TimeslotIndex,
     pub balance: Balance,
+    pub supervisor_balance: Balance,
     pub gas_limit_accumulate: UnsignedGas,
     pub gas_limit_on_transfer: UnsignedGas,
     pub code_lookups_key: LookupsKey,
@@ -415,7 +418,10 @@ impl<S: HostStateProvider> AccumulateHostContext<S> {
         let new_metadata = AccountMetadata {
             version: SERVICE_ACCOUNT_VERSION,
             code_hash: new_account_fields.code_hash,
+            supervisor_service_id: new_account_fields.supervisor_service_id,
+            supervisor_created_at: new_account_fields.supervisor_created_at,
             balance: new_account_fields.balance,
+            supervisor_balance: new_account_fields.supervisor_balance,
             gas_limit_accumulate: new_account_fields.gas_limit_accumulate,
             gas_limit_on_transfer: new_account_fields.gas_limit_on_transfer,
             octets_footprint: 81 + code_length as u64,

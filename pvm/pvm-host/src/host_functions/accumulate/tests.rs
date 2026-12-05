@@ -1608,6 +1608,7 @@ mod new_tests {
         manager_service: ServiceId,
         registrar_service: ServiceId,
         accumulate_host_balance: Balance,
+        accumulate_host_created_at: TimeslotIndex,
         code_hash_offset: MemAddress,
         code_length: RegValue,
         gas_limit_accumulate: RegValue,
@@ -1635,6 +1636,7 @@ mod new_tests {
                 manager_service: MANAGER_SERVICE,
                 registrar_service: REGISTRAR_SERVICE,
                 accumulate_host_balance: 10_000_000,
+                accumulate_host_created_at: 5,
                 code_hash_offset,
                 code_length: 30_000,
                 gas_limit_accumulate: 100,
@@ -1665,9 +1667,14 @@ mod new_tests {
         }
 
         fn prepare_state_provider(&self) -> MockStateManager {
-            MockStateManager::builder()
-                .with_empty_account(self.accumulate_host)
-                .with_balance(self.accumulate_host, self.accumulate_host_balance)
+            MockStateManager::builder().with_account(
+                self.accumulate_host,
+                AccountMetadata {
+                    balance: self.accumulate_host_balance,
+                    created_at: self.accumulate_host_created_at,
+                    ..Default::default()
+                },
+            )
         }
 
         async fn prepare_invocation_context(
@@ -1808,6 +1815,12 @@ mod new_tests {
                     }
                 }
             );
+            assert_eq!(new_account.supervisor_service_id, fixture.accumulate_host);
+            assert_eq!(
+                new_account.supervisor_created_at,
+                fixture.accumulate_host_created_at
+            );
+            assert_eq!(new_account.supervisor_balance, 0);
             assert_eq!(
                 new_account.balance,
                 AccountMetadata::get_initial_threshold_balance(

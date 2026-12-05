@@ -129,7 +129,8 @@ impl StateTransitionTest for AccumulateTest {
             }
         }
 
-        // Add service info for privileged services
+        // Add service info for privileged services that the vector does not hold.
+        // Each is its own supervisor, so that none of them is a junior of service 0.
         let mut privileged_service_ids = HashSet::new();
         privileged_service_ids.insert(pre_privileged_services.manager_service);
         for assign_service in &pre_privileged_services.assign_services {
@@ -139,7 +140,13 @@ impl StateTransitionTest for AccumulateTest {
         for privileged_service_id in privileged_service_ids {
             if !regular_account_ids.contains(&privileged_service_id) {
                 state_manager
-                    .add_account_metadata(privileged_service_id, AccountMetadata::default())
+                    .add_account_metadata(
+                        privileged_service_id,
+                        AccountMetadata {
+                            supervisor_service_id: privileged_service_id,
+                            ..Default::default()
+                        },
+                    )
                     .await?;
             }
         }
