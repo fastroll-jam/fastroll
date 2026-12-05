@@ -403,13 +403,8 @@ impl PVMInterface {
                 .await?
             }
             HostCallType::WRITE => {
-                GeneralHostFunction::<StateManager>::host_write(
-                    service_id,
-                    &pvm.state,
-                    state_manager,
-                    context,
-                )
-                .await?
+                GeneralHostFunction::<StateManager>::host_write(&pvm.state, state_manager, context)
+                    .await?
             }
             HostCallType::INFO => {
                 GeneralHostFunction::<StateManager>::host_info(

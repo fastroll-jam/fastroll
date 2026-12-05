@@ -5,7 +5,10 @@ use crate::{
     context::{InvocationContext, NewAccountFields},
     error::HostCallError,
     get_accumulate_x, get_mut_accumulate_y,
-    host_functions::{host_function_gas_costs::*, HostCallResult, HostCallReturnCode},
+    host_functions::{
+        host_function_gas_costs::*, read_reg_as_service_id_or_caller, HostCallResult,
+        HostCallReturnCode,
+    },
     macros::*,
 };
 use fr_codec::prelude::*;
@@ -1246,14 +1249,8 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
 
         // --- Check Service Account Exists (Err: WHO)
 
-        let service_id_reg = vm.read_reg(7);
-        let service_id = if service_id_reg == u64::MAX {
-            service_id
-        } else {
-            let Ok(service_id) = vm.read_reg_as_service_id(7) else {
-                continue_who!(gas)
-            };
-            service_id
+        let Some(service_id) = read_reg_as_service_id_or_caller(vm, 7, service_id) else {
+            continue_who!(gas)
         };
 
         // Service account not found

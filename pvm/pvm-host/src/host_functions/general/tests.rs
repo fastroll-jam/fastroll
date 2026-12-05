@@ -1792,7 +1792,10 @@ mod write_tests {
 
     struct WriteTestFixture {
         accumulate_host: ServiceId,
-        accumulate_host_balance: Balance,
+        service_id_reg: RegValue,
+        written_service: ServiceId,
+        written_service_supervisor: ServiceId,
+        written_service_balance: Balance,
         storage_key_mem_offset: MemAddress,
         storage_key_size: usize,
         storage_data_mem_offset: MemAddress,
@@ -1820,7 +1823,10 @@ mod write_tests {
                 storage_data_mem_offset..storage_data_mem_offset + storage_data_size as MemAddress;
             Self {
                 accumulate_host: 0,
-                accumulate_host_balance: 10_000,
+                service_id_reg: RegValue::MAX,
+                written_service: 0,
+                written_service_supervisor: 5,
+                written_service_balance: 10_000,
                 storage_key_mem_offset,
                 storage_key_size,
                 storage_data_mem_offset,
@@ -1835,8 +1841,26 @@ mod write_tests {
         }
     }
 
+    struct WriteOutcome {
+        result: HostCallResult,
+        /// Storage entry of the written service after the host call
+        storage_entry: Option<Octets>,
+        modified_service_ids: BTreeSet<ServiceId>,
+    }
+
     impl WriteTestFixture {
-        /// Gas usage `g` of `write` for the key size `r8` and the value size `r10`.
+        /// Fixture of a write to service 2 by the accumulate host 1.
+        fn with_supervisor_of_written_service(supervisor: ServiceId) -> Self {
+            Self {
+                accumulate_host: 1,
+                service_id_reg: 2,
+                written_service: 2,
+                written_service_supervisor: supervisor,
+                ..Default::default()
+            }
+        }
+
+        /// Gas usage `g` of `write` for the key size `r9` and the value size `r11`.
         fn gas(&self) -> UnsignedGas {
             WRITE_BASE_GAS
                 + memory_sized_gas(
@@ -1853,10 +1877,11 @@ mod write_tests {
             VMStateBuilder::builder()
                 .with_pc(0)
                 .with_gas_counter(100_000)
-                .with_reg(7, self.storage_key_mem_offset)
-                .with_reg(8, self.storage_key_size as RegValue)
-                .with_reg(9, self.storage_data_mem_offset)
-                .with_reg(10, self.storage_data_size as RegValue)
+                .with_reg(7, self.service_id_reg)
+                .with_reg(8, self.storage_key_mem_offset)
+                .with_reg(9, self.storage_key_size as RegValue)
+                .with_reg(10, self.storage_data_mem_offset)
+                .with_reg(11, self.storage_data_size as RegValue)
                 .with_mem_data(self.storage_key_mem_offset, self.storage_key.as_slice())?
                 .with_mem_data(self.storage_data_mem_offset, self.storage_data.as_slice())
         }
@@ -1864,10 +1889,18 @@ mod write_tests {
         fn prepare_state_provider(&self) -> MockStateManager {
             let provider = MockStateManager::builder()
                 .with_empty_account(self.accumulate_host)
-                .with_balance(self.accumulate_host, self.accumulate_host_balance);
+                .with_empty_account(self.written_service_supervisor)
+                .with_account(
+                    self.written_service,
+                    AccountMetadata {
+                        supervisor_service_id: self.written_service_supervisor,
+                        balance: self.written_service_balance,
+                        ..Default::default()
+                    },
+                );
             match &self.prev_storage_data {
                 Some(prev_data) => provider.with_storage_entry(
-                    self.accumulate_host,
+                    self.written_service,
                     self.storage_key.clone(),
                     AccountStorageEntry::new(Octets::from_vec(prev_data.clone())),
                 ),
@@ -1929,11 +1962,15 @@ mod write_tests {
         }
 
         fn host_call_result_full(&self) -> HostCallResult {
+            self.host_call_result_with_code(HostCallReturnCode::FULL)
+        }
+
+        fn host_call_result_with_code(&self, return_code: HostCallReturnCode) -> HostCallResult {
             HostCallResult {
                 exit_reason: ExitReason::Continue,
                 vm_change: HostCallVMStateChange {
                     gas_charge: self.gas(),
-                    r7_write: Some(HostCallReturnCode::FULL as RegValue),
+                    r7_write: Some(return_code as RegValue),
                     r8_write: None,
                     memory_write: None,
                     writable_pages: None,
@@ -1952,7 +1989,7 @@ mod write_tests {
                 .unwrap()
                 .partial_state
                 .accounts_sandbox
-                .get_account_storage_entry(state_provider, self.accumulate_host, &self.storage_key)
+                .get_account_storage_entry(state_provider, self.written_service, &self.storage_key)
                 .await?
                 .map(|e| e.value.clone()))
         }
@@ -1965,19 +2002,21 @@ mod write_tests {
             items_footprint: u32,
             octets_footprint: u64,
         ) -> Result<(HostCallResult, Option<Octets>), Box<dyn Error>> {
-            self.write_with_state_provider(
-                self.prepare_state_provider()
-                    .with_footprints(self.accumulate_host, items_footprint, octets_footprint)
-                    .with_gratis_storage_offset(self.accumulate_host, Balance::MAX),
-            )
-            .await
+            let outcome = self
+                .write_with_state_provider(
+                    self.prepare_state_provider()
+                        .with_footprints(self.written_service, items_footprint, octets_footprint)
+                        .with_gratis_storage_offset(self.written_service, Balance::MAX),
+                )
+                .await?;
+            Ok((outcome.result, outcome.storage_entry))
         }
 
-        /// Writes the storage entry and returns the host-call result and the storage entry after the host call.
+        /// Writes the storage entry with its key and value readable.
         async fn write_with_state_provider(
             &self,
             state_provider: MockStateManager,
-        ) -> Result<(HostCallResult, Option<Octets>), Box<dyn Error>> {
+        ) -> Result<WriteOutcome, Box<dyn Error>> {
             let vm = self
                 .prepare_vm_builder()?
                 .with_mem_readable_range(self.mem_readable_range_for_key.clone())?
@@ -1988,17 +2027,25 @@ mod write_tests {
                 .prepare_invocation_context(state_provider.clone())
                 .await?;
 
-            let res = GeneralHostFunction::<MockStateManager>::host_write(
-                self.accumulate_host,
+            let result = GeneralHostFunction::<MockStateManager>::host_write(
                 &vm,
                 state_provider.clone(),
                 &mut context,
             )
             .await?;
+            let modified_service_ids = context
+                .get_accumulate_x()
+                .unwrap()
+                .modified_service_ids
+                .clone();
             let storage_entry = self
                 .get_storage_entry_from_partial_state(state_provider, context)
                 .await?;
-            Ok((res, storage_entry))
+            Ok(WriteOutcome {
+                result,
+                storage_entry,
+                modified_service_ids,
+            })
         }
     }
 
@@ -2017,7 +2064,6 @@ mod write_tests {
             .await?;
 
         let res = GeneralHostFunction::<MockStateManager>::host_write(
-            fixture.accumulate_host,
             &vm,
             state_provider.clone(),
             &mut context,
@@ -2054,7 +2100,6 @@ mod write_tests {
             .await?;
 
         let res = GeneralHostFunction::<MockStateManager>::host_write(
-            fixture.accumulate_host,
             &vm,
             state_provider.clone(),
             &mut context,
@@ -2091,7 +2136,6 @@ mod write_tests {
             .await?;
 
         let res = GeneralHostFunction::<MockStateManager>::host_write(
-            fixture.accumulate_host,
             &vm,
             state_provider.clone(),
             &mut context,
@@ -2109,6 +2153,152 @@ mod write_tests {
     }
 
     #[tokio::test]
+    async fn test_write_by_effective_supervisor() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        let fixture = WriteTestFixture::with_supervisor_of_written_service(1);
+        let outcome = fixture
+            .write_with_state_provider(fixture.prepare_state_provider())
+            .await?;
+        assert_eq!(outcome.result, fixture.host_call_result_successful());
+        assert_eq!(
+            outcome.storage_entry,
+            Some(Octets::from_vec(fixture.storage_data.clone()))
+        );
+        assert_eq!(
+            outcome.modified_service_ids,
+            BTreeSet::from([fixture.written_service])
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_write_by_other_service_returns_huh() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        // The balance does not cover the write either, but `HUH` precedes `FULL`
+        let fixture = WriteTestFixture {
+            written_service_balance: 0,
+            ..WriteTestFixture::with_supervisor_of_written_service(2)
+        };
+        let outcome = fixture
+            .write_with_state_provider(fixture.prepare_state_provider())
+            .await?;
+        assert_eq!(
+            outcome.result,
+            fixture.host_call_result_with_code(HostCallReturnCode::HUH)
+        );
+        assert_eq!(
+            outcome.storage_entry,
+            fixture.prev_storage_data.map(Octets::from_vec)
+        );
+        assert!(outcome.modified_service_ids.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_write_service_not_found_returns_who() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        // No service has the id 3, and `2^32 + 2` names no service even though service 2 exists
+        for service_id_reg in [3, (1 << 32) + 2] {
+            let fixture = WriteTestFixture {
+                service_id_reg,
+                ..WriteTestFixture::with_supervisor_of_written_service(1)
+            };
+            let outcome = fixture
+                .write_with_state_provider(fixture.prepare_state_provider())
+                .await?;
+            assert_eq!(
+                outcome.result,
+                fixture.host_call_result_with_code(HostCallReturnCode::WHO)
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_write_service_not_found_mem_not_readable_panics() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        let fixture = WriteTestFixture {
+            service_id_reg: 3,
+            ..WriteTestFixture::with_supervisor_of_written_service(1)
+        };
+        let vm = fixture
+            .prepare_vm_builder()?
+            .with_mem_readable_range(fixture.mem_readable_range_for_key.clone())?
+            .build();
+        let state_provider = Arc::new(fixture.prepare_state_provider());
+        let mut context = fixture
+            .prepare_invocation_context(state_provider.clone())
+            .await?;
+
+        let res =
+            GeneralHostFunction::<MockStateManager>::host_write(&vm, state_provider, &mut context)
+                .await?;
+        assert_eq!(res, fixture.host_call_result_panic());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_write_removing_missing_entry() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        let fixture_with_balance = |balance| WriteTestFixture {
+            written_service_balance: balance,
+            storage_data_size: 0,
+            storage_data: Vec::new(),
+            prev_storage_data: None,
+            prev_storage_data_size: 0,
+            ..Default::default()
+        };
+
+        // The threshold balance of an account without items is `B_S`, and applies without a footprint change, too
+        let fixture = fixture_with_balance(MIN_BASIC_BALANCE - 1);
+        let outcome = fixture
+            .write_with_state_provider(fixture.prepare_state_provider())
+            .await?;
+        assert_eq!(outcome.result, fixture.host_call_result_full());
+        assert!(outcome.modified_service_ids.is_empty());
+
+        // A removal that changes nothing still modifies the service
+        let fixture = fixture_with_balance(MIN_BASIC_BALANCE);
+        let outcome = fixture
+            .write_with_state_provider(fixture.prepare_state_provider())
+            .await?;
+        assert_eq!(
+            outcome.result,
+            fixture.host_call_result_successful_no_prev_entry()
+        );
+        assert_eq!(
+            outcome.modified_service_ids,
+            BTreeSet::from([fixture.written_service])
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_write_empty_value_at_offset_beyond_memory() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        let fixture = WriteTestFixture {
+            storage_data_size: 0,
+            storage_data: Vec::new(),
+            ..Default::default()
+        };
+        let vm = fixture
+            .prepare_vm_builder()?
+            .with_mem_readable_range(fixture.mem_readable_range_for_key.clone())?
+            .with_reg(10, RegValue::MAX)
+            .build();
+        let state_provider = Arc::new(fixture.prepare_state_provider());
+        let mut context = fixture
+            .prepare_invocation_context(state_provider.clone())
+            .await?;
+
+        let res =
+            GeneralHostFunction::<MockStateManager>::host_write(&vm, state_provider, &mut context)
+                .await?;
+        assert_eq!(res, fixture.host_call_result_successful());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_write_mem_not_readable_storage_key() -> Result<(), Box<dyn Error>> {
         setup_tracing();
         let fixture = WriteTestFixture::default();
@@ -2122,7 +2312,6 @@ mod write_tests {
             .await?;
 
         let res = GeneralHostFunction::<MockStateManager>::host_write(
-            fixture.accumulate_host,
             &vm,
             state_provider.clone(),
             &mut context,
@@ -2154,7 +2343,6 @@ mod write_tests {
             .await?;
 
         let res = GeneralHostFunction::<MockStateManager>::host_write(
-            fixture.accumulate_host,
             &vm,
             state_provider.clone(),
             &mut context,
@@ -2176,7 +2364,7 @@ mod write_tests {
     async fn test_write_insufficient_balance() -> Result<(), Box<dyn Error>> {
         setup_tracing();
         let fixture = WriteTestFixture {
-            accumulate_host_balance: 0,
+            written_service_balance: 0,
             ..Default::default()
         };
         let vm = fixture
@@ -2190,7 +2378,6 @@ mod write_tests {
             .await?;
 
         let res = GeneralHostFunction::<MockStateManager>::host_write(
-            fixture.accumulate_host,
             &vm,
             state_provider.clone(),
             &mut context,
@@ -2213,7 +2400,7 @@ mod write_tests {
     ) -> Result<(), Box<dyn Error>> {
         setup_tracing();
         let fixture = WriteTestFixture {
-            accumulate_host_balance: Balance::MAX,
+            written_service_balance: Balance::MAX,
             prev_storage_data: None,
             prev_storage_data_size: 0,
             ..Default::default()
@@ -2234,20 +2421,20 @@ mod write_tests {
                 false,
             ),
         ] {
-            let (res, storage_entry) = fixture
+            let outcome = fixture
                 .write_with_state_provider(
                     fixture
                         .prepare_state_provider()
-                        .with_supervisor_balance(fixture.accumulate_host, supervisor_balance)
+                        .with_supervisor_balance(fixture.written_service, supervisor_balance)
                         .with_footprints(
-                            fixture.accumulate_host,
+                            fixture.written_service,
                             0,
                             u64::MAX - new_entry_octets_footprint,
                         ),
                 )
                 .await?;
-            assert_eq!(res, expected_result);
-            assert_eq!(storage_entry.is_some(), is_written);
+            assert_eq!(outcome.result, expected_result);
+            assert_eq!(outcome.storage_entry.is_some(), is_written);
         }
         Ok(())
     }

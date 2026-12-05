@@ -4,7 +4,10 @@ mod tests;
 use crate::{
     context::InvocationContext,
     error::HostCallError,
-    host_functions::{host_function_gas_costs::*, HostCallResult, HostCallReturnCode},
+    host_functions::{
+        host_function_gas_costs::*, read_reg_as_service_id_or_caller, HostCallResult,
+        HostCallReturnCode,
+    },
     macros::*,
 };
 use fr_codec::prelude::*;
@@ -14,7 +17,10 @@ use fr_common::{
 };
 use fr_pvm_core::{
     program::types::formatted_program::FormattedProgram,
-    state::{state_change::HostCallVMStateChange, vm_state::VMState},
+    state::{
+        state_change::HostCallVMStateChange,
+        vm_state::{RegIndex, VMState},
+    },
 };
 use fr_pvm_types::{common::RegValue, invoke_args::RefineInvokeArgs};
 use fr_state::{
@@ -307,14 +313,8 @@ impl<S: HostStateProvider> GeneralHostFunction<S> {
 
         // --- Check Preimage (Err: NONE)
 
-        let service_id_reg = vm.read_reg(7);
-        let service_id = if service_id_reg == u64::MAX {
-            service_id
-        } else {
-            let Ok(service_id_reg) = vm.read_reg_as_service_id(7) else {
-                continue_none!(gas)
-            };
-            service_id_reg
+        let Some(service_id) = read_reg_as_service_id_or_caller(vm, 7, service_id) else {
+            continue_none!(gas)
         };
         let Ok(Some(entry)) = accounts_sandbox
             .get_account_preimages_entry(state_provider, service_id, &hash)
@@ -377,7 +377,6 @@ impl<S: HostStateProvider> GeneralHostFunction<S> {
 
         // --- Read from Memory (Err: Panic)
 
-        let service_id_reg = vm.read_reg(7);
         let Ok(key_offset) = vm.read_reg_as_mem_address(8) else {
             host_call_panic!(gas)
         };
@@ -395,13 +394,8 @@ impl<S: HostStateProvider> GeneralHostFunction<S> {
 
         // --- Check Storage Entry (Err: NONE)
 
-        let service_id = if service_id_reg == u64::MAX {
-            service_id
-        } else {
-            let Ok(service_id_reg) = vm.read_reg_as_service_id(7) else {
-                continue_none!(gas)
-            };
-            service_id_reg
+        let Some(service_id) = read_reg_as_service_id_or_caller(vm, 7, service_id) else {
+            continue_none!(gas)
         };
         let Ok(Some(entry)) = accounts_sandbox
             .get_account_storage_entry(state_provider, service_id, &storage_key)
@@ -441,12 +435,11 @@ impl<S: HostStateProvider> GeneralHostFunction<S> {
         )
     }
 
-    /// Writes an entry to the storage of the service account hosting the code being executed,
-    /// using a key and value read from the memory.
+    /// Writes an entry to the storage of the specified service account, using a key and value read from the memory.
+    /// Only the service itself and its effective supervisor may write to it.
     /// If the value size is zero, the entry corresponding to the key is removed.
     /// The size of the previous value, if any, is returned via the register.
     pub async fn host_write(
-        service_id: ServiceId,
         vm: &VMState,
         state_provider: Arc<S>,
         context: &mut InvocationContext<S>,
@@ -455,89 +448,76 @@ impl<S: HostStateProvider> GeneralHostFunction<S> {
         let gas = WRITE_BASE_GAS
             .saturating_add(memory_sized_gas(
                 WRITE_KEY_GAS_PER_1024_OCTETS,
-                vm.read_reg(8),
+                vm.read_reg(9),
             ))
             .saturating_add(memory_sized_gas(
                 WRITE_VALUE_GAS_PER_1024_OCTETS,
-                vm.read_reg(10),
+                vm.read_reg(11),
             ));
         check_out_of_gas!(vm.gas_counter, gas);
-        let accounts_sandbox = get_mut_accounts_sandbox!(context);
+        let x = get_mut_accumulate_x!(context);
+        let accounts_sandbox = &mut x.partial_state.accounts_sandbox;
 
         // --- Read from Memory (Err: Panic)
 
-        let Ok(key_offset) = vm.read_reg_as_mem_address(7) else {
+        let Some(storage_key) = read_mem_octets(vm, 8, 9) else {
             host_call_panic!(gas)
         };
-        let Ok(key_size) = vm.read_reg_as_usize(8) else {
-            host_call_panic!(gas)
-        };
-        let Ok(value_offset) = vm.read_reg_as_mem_address(9) else {
-            host_call_panic!(gas)
-        };
-        let Ok(value_size) = vm.read_reg_as_usize(10) else {
+        let Some(storage_value) = read_mem_octets(vm, 10, 11) else {
             host_call_panic!(gas)
         };
 
-        if !vm.memory.is_address_range_readable(key_offset, key_size)
-            || (value_size > 0
-                && !vm
-                    .memory
-                    .is_address_range_readable(value_offset, value_size))
-        {
-            host_call_panic!(gas)
+        // --- Check Service (Err: WHO)
+
+        let Some(service_id) = read_reg_as_service_id_or_caller(vm, 7, x.accumulate_host) else {
+            continue_who!(gas)
+        };
+        let Some(effective_supervisor) = accounts_sandbox
+            .effective_supervisor(state_provider.clone(), service_id)
+            .await?
+        else {
+            continue_who!(gas)
+        };
+
+        // --- Check Privilege (Err: HUH)
+
+        if ![service_id, effective_supervisor].contains(&x.accumulate_host) {
+            continue_huh!(gas)
         }
-        let Ok(storage_key) = vm.memory.read_bytes(key_offset, key_size) else {
-            host_call_panic!(gas)
-        };
-        let storage_key = Octets::from_vec(storage_key);
 
-        // Threshold balance change simulation
-        let maybe_prev_storage_entry = accounts_sandbox
+        // --- Check Balance (Err: FULL)
+
+        let value_size = storage_value.len();
+        let prev_storage_entry = accounts_sandbox
             .get_account_storage_entry(state_provider.clone(), service_id, &storage_key)
-            .await
-            .ok()
-            .flatten();
-
-        let new_storage_entry = if value_size == 0 {
-            None
-        } else {
-            let Ok(write_val) = vm.memory.read_bytes(value_offset, value_size) else {
-                host_call_panic!(gas)
-            };
-
-            Some(AccountStorageEntryExt::from_entry(
+            .await?;
+        let new_storage_entry = (value_size > 0).then(|| {
+            AccountStorageEntryExt::from_entry(
                 &storage_key,
                 AccountStorageEntry {
-                    value: Octets::from_vec(write_val),
+                    value: storage_value,
                 },
-            ))
-        };
-
+            )
+        });
         let storage_usage_delta = AccountMetadata::calculate_storage_usage_delta(
-            maybe_prev_storage_entry.as_ref(),
+            prev_storage_entry.as_ref(),
             new_storage_entry.as_ref(),
         )
         .unwrap_or_default(); // Attempting to delete a storage entry that doesn't exist is basically a no-op
 
-        // --- Check Balance (Err: FULL)
+        let metadata = accounts_sandbox
+            .get_account_metadata(state_provider.clone(), service_id)
+            .await?
+            .ok_or(HostCallError::AccountNotFound(service_id))?; // unreachable (the service exists)
 
-        if !storage_usage_delta.is_zero() {
-            let metadata = accounts_sandbox
-                .get_account_metadata(state_provider.clone(), service_id)
-                .await?
-                .ok_or(HostCallError::AccountNotFound(service_id))?; // unreachable (accumulate host / transfer subject account not found)
-
-            // A footprint out of range also gives `FULL`
-            let Some(simulated_threshold_balance) =
-                metadata.simulate_threshold_balance_after_mutation(Some(storage_usage_delta), None)
-            else {
-                continue_full!(gas)
-            };
-
-            if simulated_threshold_balance > metadata.footprint_backing_balance() {
-                continue_full!(gas)
-            }
+        // A footprint out of range also gives `FULL`
+        let Some(simulated_threshold_balance) =
+            metadata.simulate_threshold_balance_after_mutation(Some(storage_usage_delta), None)
+        else {
+            continue_full!(gas)
+        };
+        if simulated_threshold_balance > metadata.footprint_backing_balance() {
+            continue_full!(gas)
         }
 
         // --- OK
@@ -552,7 +532,7 @@ impl<S: HostStateProvider> GeneralHostFunction<S> {
                     new_entry,
                 )
                 .await
-                .map_err(|_| HostCallError::AccountStorageInsertionFailed)?; // unreachable (accumulate host / transfer subject account not found)
+                .map_err(|_| HostCallError::AccountStorageInsertionFailed)?; // unreachable (the service exists)
         } else {
             // Remove the entry if the size of the new entry value is zero
             accounts_sandbox
@@ -562,7 +542,7 @@ impl<S: HostStateProvider> GeneralHostFunction<S> {
                     storage_key.clone(),
                 )
                 .await
-                .map_err(|_| HostCallError::AccountStorageRemovalFailed)?; // unreachable (accumulate host / transfer subject account not found)
+                .map_err(|_| HostCallError::AccountStorageRemovalFailed)?; // unreachable (the service exists)
         }
 
         // Update storage footprints
@@ -576,17 +556,16 @@ impl<S: HostStateProvider> GeneralHostFunction<S> {
                 },
             )
             .await?;
+        x.modified_service_ids.insert(service_id);
 
         tracing::debug!(
             "WRITE s={service_id} key={storage_key} state_key={} len={value_size}",
             get_account_storage_state_key(service_id, &storage_key)?,
         );
 
-        let prev_storage_val_size_or_return_code = if let Some(ref entry) = maybe_prev_storage_entry
-        {
-            entry.value.len() as u64
-        } else {
-            HostCallReturnCode::NONE as u64
+        let prev_storage_val_size_or_return_code = match prev_storage_entry {
+            Some(entry) => entry.value.len() as RegValue,
+            None => HostCallReturnCode::NONE as RegValue,
         };
         continue_with_vm_change!(gas: gas,r7: prev_storage_val_size_or_return_code)
     }
@@ -605,14 +584,8 @@ impl<S: HostStateProvider> GeneralHostFunction<S> {
 
         // --- Get Service Info (Err: NONE)
 
-        let service_id_reg = vm.read_reg(7);
-        let service_id = if service_id_reg == u64::MAX {
-            service_id
-        } else {
-            let Ok(service_id_reg) = vm.read_reg_as_service_id(7) else {
-                continue_none!(gas)
-            };
-            service_id_reg
+        let Some(service_id) = read_reg_as_service_id_or_caller(vm, 7, service_id) else {
+            continue_none!(gas)
         };
         let Ok(Some(metadata)) = accounts_sandbox
             .get_account_metadata(state_provider, service_id)
@@ -656,4 +629,21 @@ impl<S: HostStateProvider> GeneralHostFunction<S> {
             mem_data: info[info_read_offset..info_read_offset + info_write_len].to_vec()
         )
     }
+}
+
+/// Reads the octets from the offset in register `offset_index`, as many as the size in register `size_index`.
+/// Returns `None` if they are not readable. The empty range of size 0 is readable at any offset.
+fn read_mem_octets(vm: &VMState, offset_index: RegIndex, size_index: RegIndex) -> Option<Octets> {
+    let size = vm.read_reg_as_usize(size_index).ok()?;
+    if size == 0 {
+        return Some(Octets::default());
+    }
+    let offset = vm.read_reg_as_mem_address(offset_index).ok()?;
+    if !vm.memory.is_address_range_readable(offset, size) {
+        return None;
+    }
+    vm.memory
+        .read_bytes(offset, size)
+        .ok()
+        .map(Octets::from_vec)
 }
