@@ -825,6 +825,52 @@ mod expunge_tests {
     }
 }
 
+mod pages_tests {
+    use super::*;
+
+    /// Runs `pages` on inner VM 0 with the page offset `p`, the page count `c` and the mode `r`.
+    fn pages(
+        context: &mut InvocationContext<MockStateManager>,
+        page_offset: RegValue,
+        pages_count: RegValue,
+        mode: RegValue,
+    ) -> Result<HostCallResult, Box<dyn Error>> {
+        let vm = VMStateBuilder::builder()
+            .with_gas_counter(100_000)
+            .with_reg(7, 0u64)
+            .with_reg(8, page_offset)
+            .with_reg(9, pages_count)
+            .with_reg(10, mode)
+            .build();
+        Ok(RefineHostFunction::<MockStateManager>::host_pages(
+            &vm, context,
+        )?)
+    }
+
+    #[test]
+    fn test_pages_huh_when_page_range_ends_past_memory() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        let page_count_limit = ((1 << 32) / PAGE_SIZE) as RegValue;
+        for (page_offset, description) in [
+            (page_count_limit - 1, "ends at `2^32 / Z_P`"),
+            (RegValue::MAX, "ends at `2^64`"),
+        ] {
+            for mode in 0..=4 {
+                let mut context = InvocationContextBuilder::refine_context_builder()
+                    .with_inner_pvm_instances(vec![inner_pvm(&SINGLE_TRAP)?])
+                    .build();
+                let res = pages(&mut context, page_offset, 1, mode)?;
+                assert_eq!(
+                    res,
+                    continue_result(HostCallReturnCode::HUH as RegValue, pages_gas(mode, 1)),
+                    "{description}, mode {mode}"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 mod invoke_tests {
     use super::*;
     use crate::host_functions::InnerPVMResultConstant;

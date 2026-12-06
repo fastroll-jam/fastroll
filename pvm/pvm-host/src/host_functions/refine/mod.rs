@@ -396,16 +396,16 @@ impl<S: HostStateProvider> RefineHostFunction<S> {
             continue_huh!(gas)
         };
 
-        if mode > 4
-            || inner_memory_page_offset < 16
-            || inner_memory_page_offset + pages_count >= (1 << 32) / PAGE_SIZE
-        {
+        // A page range that ends at `2^64` or more is past the memory as well
+        let Some(page_end) = inner_memory_page_offset.checked_add(pages_count) else {
+            continue_huh!(gas)
+        };
+        if mode > 4 || inner_memory_page_offset < 16 || page_end >= (1 << 32) / PAGE_SIZE {
             continue_huh!(gas)
         }
 
         // cannot allocate new pages without clearing values
         let page_start = inner_memory_page_offset;
-        let page_end = inner_memory_page_offset + pages_count;
         if mode > 2 && !inner_memory_mut.is_page_range_readable(page_start..page_end) {
             continue_huh!(gas)
         }
