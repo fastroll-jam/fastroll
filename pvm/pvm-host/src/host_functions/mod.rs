@@ -4,10 +4,14 @@ use crate::{
 };
 use fr_common::{ServiceId, UnsignedGas};
 use fr_pvm_core::state::{
+    memory::Memory,
     state_change::HostCallVMStateChange,
     vm_state::{RegIndex, VMState},
 };
-use fr_pvm_types::{common::RegValue, exit_reason::ExitReason};
+use fr_pvm_types::{
+    common::{MemAddress, RegValue},
+    exit_reason::ExitReason,
+};
 use fr_state::provider::HostStateProvider;
 use std::sync::Arc;
 
@@ -150,4 +154,30 @@ pub(crate) fn read_reg_as_service_id_or_caller(
         return Some(caller);
     }
     vm.read_reg_as_service_id(index).ok()
+}
+
+/// Reads `len` octets of `memory` from `offset`, or returns `None` when the range is not readable.
+/// The empty range of size 0 is readable at any offset, even one of `2^32` or more.
+pub(crate) fn read_memory_range(memory: &Memory, offset: RegValue, len: usize) -> Option<Vec<u8>> {
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    let offset = MemAddress::try_from(offset).ok()?;
+    memory.read_bytes(offset, len).ok()
+}
+
+/// Returns `offset` as a memory address when `len` octets of `memory` from it are writable, or `None` otherwise.
+/// The empty range of size 0 is writable at any offset. A write of no octets changes no memory, so an offset of `2^32` or more gives 0.
+pub(crate) fn writable_memory_offset(
+    memory: &Memory,
+    offset: RegValue,
+    len: usize,
+) -> Option<MemAddress> {
+    if len == 0 {
+        return Some(MemAddress::try_from(offset).unwrap_or(0));
+    }
+    let offset = MemAddress::try_from(offset).ok()?;
+    memory
+        .is_address_range_writable(offset, len)
+        .then_some(offset)
 }

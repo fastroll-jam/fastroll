@@ -14,6 +14,10 @@ Notable changes to FastRoll, per release. The format is based on [Keep a Changel
 
 ## [Unreleased]
 
+### Fixed
+
+- Treat a memory range of size 0 as readable and writable at any offset in `bless`, `fetch`, `info`, `read`, `lookup`, `historical_lookup`, `export`, `provide`, `peek` and `poke`, as the GP does, instead of panicking or returning `OOB` for an offset of `2^32` or more
+
 ## [0.3.1] - 2026-12-08
 
 Graypaper: 0.8.1

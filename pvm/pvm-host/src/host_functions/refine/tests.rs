@@ -3,19 +3,34 @@ use crate::{
     host_functions::{
         host_function_gas_costs::*,
         refine::RefineHostFunction,
-        test_utils::{InvocationContextBuilder, MockStateManager, VMStateBuilder},
+        test_utils::{
+            InvocationContextBuilder, MockStateManager, VMStateBuilder, OFFSET_BEYOND_MEMORY,
+        },
         HostCallResult, HostCallReturnCode,
     },
     inner_vm::{InnerPVM, ProgramModule},
 };
-use fr_common::{utils::tracing::setup_tracing, ServiceId, SignedGas, TimeslotIndex, UnsignedGas};
-use fr_pvm_core::state::{state_change::HostCallVMStateChange, vm_state::VMState};
+use fr_common::{
+    utils::tracing::setup_tracing, ByteArray, Hash32, ServiceId, SignedGas, TimeslotIndex,
+    UnsignedGas,
+};
+use fr_pvm_core::state::{
+    state_change::{HostCallVMStateChange, VMStateMutator},
+    vm_state::VMState,
+};
 use fr_pvm_types::{
     common::{MemAddress, RegValue},
     constants::{INIT_ZONE_SIZE, MAX_INNER_PVM_INSTANCES, MAX_MODULE_HANDLES_IN_USE, PAGE_SIZE},
     exit_reason::ExitReason,
 };
 use std::{error::Error, sync::Arc};
+
+const REFINE_SERVICE_ID: ServiceId = 1;
+const LOOKUP_ANCHOR_TIMESLOT: TimeslotIndex = 100;
+const PREIMAGE_HASH: Hash32 = ByteArray([7; 32]);
+
+/// Offset of the only readable page, which holds a program or a preimage hash
+const READABLE_PAGE_OFFSET: MemAddress = (INIT_ZONE_SIZE + PAGE_SIZE) as MemAddress;
 
 /// A program with an empty jump table and a single `trap` instruction.
 const SINGLE_TRAP: [u8; 5] = [0, 0, 1, 0, 1];
@@ -115,15 +130,8 @@ fn expunge_module(
 
 mod compile_tests {
     use super::*;
-    use fr_common::{ByteArray, Hash32};
 
-    const REFINE_SERVICE_ID: ServiceId = 1;
     const OTHER_SERVICE_ID: ServiceId = 2;
-    const LOOKUP_ANCHOR_TIMESLOT: TimeslotIndex = 100;
-    const PREIMAGE_HASH: Hash32 = ByteArray([7; 32]);
-
-    /// Offset of the only readable page, which holds the program or the preimage hash
-    const READABLE_PAGE_OFFSET: MemAddress = (INIT_ZONE_SIZE + PAGE_SIZE) as MemAddress;
 
     /// Arguments of `compile` in `r7` to `r11`.
     #[derive(Clone, Copy)]
@@ -379,7 +387,7 @@ mod compile_tests {
             (
                 "program at `2^32`",
                 CompileArgs {
-                    mem_offset: 1 << 32,
+                    mem_offset: OFFSET_BEYOND_MEMORY,
                     ..from_memory
                 },
             ),
@@ -422,7 +430,7 @@ mod compile_tests {
             (
                 "empty program, since an empty range is readable at `2^32`",
                 CompileArgs {
-                    mem_offset: 1 << 32,
+                    mem_offset: OFFSET_BEYOND_MEMORY,
                     ..CompileArgs::from_memory(0)
                 },
                 &SINGLE_TRAP[..],
@@ -436,7 +444,7 @@ mod compile_tests {
                 "unknown mode, which reads no memory",
                 CompileArgs {
                     mode: 2,
-                    mem_offset: 1 << 32,
+                    mem_offset: OFFSET_BEYOND_MEMORY,
                     ..CompileArgs::from_memory(SINGLE_TRAP.len())
                 },
                 &SINGLE_TRAP[..],
@@ -529,7 +537,7 @@ mod compile_tests {
         setup_tracing();
         let mut context = context_with_modules(MAX_MODULE_HANDLES_IN_USE)?;
         let args = CompileArgs {
-            mem_offset: 1 << 32,
+            mem_offset: OFFSET_BEYOND_MEMORY,
             ..CompileArgs::from_memory(SINGLE_TRAP.len())
         };
 
@@ -1001,6 +1009,129 @@ mod invoke_tests {
         assert_eq!(res.exit_reason, ExitReason::OutOfGas);
         assert_eq!(res.vm_change.gas_charge, gas_counter as UnsignedGas);
         assert_eq!(inner_pvm_0(&mut context).pc, 0, "the inner VM does not run");
+        Ok(())
+    }
+}
+
+mod export_tests {
+    use super::*;
+
+    #[test]
+    fn test_export_empty_segment_at_offset_beyond_memory() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        let mut context = InvocationContextBuilder::refine_context_builder().build();
+        let vm = VMStateBuilder::builder()
+            .with_gas_counter(100_000)
+            .with_reg(7, OFFSET_BEYOND_MEMORY)
+            .with_reg(8, 0u64)
+            .build();
+
+        let res = RefineHostFunction::<MockStateManager>::host_export(&vm, &mut context)?;
+        assert_eq!(res, continue_result(0, EXPORT_GAS));
+        let export_segments = &context.get_refine_x().unwrap().export_segments;
+        assert_eq!(export_segments.len(), 1);
+        assert!(export_segments[0].iter().all(|&octet| octet == 0));
+        Ok(())
+    }
+}
+
+mod peek_poke_tests {
+    use super::*;
+
+    /// Runs `peek` or `poke` of size 0 on inner VM 0, with the host offset `r8` and the inner offset `r9`.
+    /// Applies the result to the host VM, which must accept its write of no octets.
+    fn peek_or_poke_empty_range(
+        is_peek: bool,
+        host_offset: RegValue,
+        inner_offset: RegValue,
+    ) -> Result<HostCallResult, Box<dyn Error>> {
+        let mut context = InvocationContextBuilder::refine_context_builder()
+            .with_inner_pvm_instances(vec![inner_pvm(&SINGLE_TRAP)?])
+            .build();
+        let mut vm = VMStateBuilder::builder()
+            .with_gas_counter(100_000)
+            .with_reg(7, 0u64)
+            .with_reg(8, host_offset)
+            .with_reg(9, inner_offset)
+            .with_reg(10, 0u64)
+            .build();
+        let res = if is_peek {
+            RefineHostFunction::<MockStateManager>::host_peek(&vm, &mut context)?
+        } else {
+            RefineHostFunction::<MockStateManager>::host_poke(&vm, &mut context)?
+        };
+        VMStateMutator::apply_host_call_state_change(&mut vm, &res.vm_change)?;
+        Ok(res)
+    }
+
+    #[test]
+    fn test_peek_and_poke_empty_range_at_offset_beyond_memory() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        for (is_peek, gas) in [(true, PEEK_BASE_GAS), (false, POKE_BASE_GAS)] {
+            for (host_offset, inner_offset) in [
+                (OFFSET_BEYOND_MEMORY, INIT_ZONE_SIZE as RegValue),
+                (INIT_ZONE_SIZE as RegValue, OFFSET_BEYOND_MEMORY),
+            ] {
+                let res = peek_or_poke_empty_range(is_peek, host_offset, inner_offset)?;
+                let case = format!(
+                    "peek {is_peek}, host offset {host_offset}, inner offset {inner_offset}"
+                );
+                assert_eq!(res.exit_reason, ExitReason::Continue, "{case}");
+                assert_eq!(
+                    res.vm_change.r7_write,
+                    Some(HostCallReturnCode::OK as RegValue),
+                    "{case}"
+                );
+                assert_eq!(res.vm_change.gas_charge, gas, "{case}");
+            }
+        }
+        Ok(())
+    }
+}
+
+mod historical_lookup_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_historical_lookup_empty_range_at_offset_beyond_memory(
+    ) -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        let preimage = vec![1, 2, 3];
+        let state_provider = Arc::new(
+            MockStateManager::builder()
+                .with_empty_account(REFINE_SERVICE_ID)
+                .with_historical_preimage(
+                    REFINE_SERVICE_ID,
+                    LOOKUP_ANCHOR_TIMESLOT,
+                    PREIMAGE_HASH,
+                    preimage.clone(),
+                ),
+        );
+        let mut context = InvocationContextBuilder::refine_context_builder()
+            .with_lookup_anchor_timeslot(LOOKUP_ANCHOR_TIMESLOT)
+            .build();
+        let vm = VMStateBuilder::builder()
+            .with_gas_counter(100_000)
+            .with_reg(7, RegValue::MAX)
+            .with_reg(8, READABLE_PAGE_OFFSET)
+            .with_reg(9, OFFSET_BEYOND_MEMORY)
+            .with_reg(10, 0u64)
+            .with_reg(11, 0u64)
+            .with_mem_data(READABLE_PAGE_OFFSET, &*PREIMAGE_HASH)?
+            .with_mem_readable_range(
+                READABLE_PAGE_OFFSET..READABLE_PAGE_OFFSET + PREIMAGE_HASH.len() as MemAddress,
+            )?
+            .build();
+
+        let res = RefineHostFunction::<MockStateManager>::host_historical_lookup(
+            REFINE_SERVICE_ID,
+            &vm,
+            &mut context,
+            state_provider,
+        )
+        .await?;
+        assert_eq!(res.exit_reason, ExitReason::Continue);
+        assert_eq!(res.vm_change.r7_write, Some(preimage.len() as RegValue));
         Ok(())
     }
 }

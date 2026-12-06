@@ -6,8 +6,8 @@ use crate::{
     error::HostCallError,
     get_accumulate_x, get_mut_accumulate_y,
     host_functions::{
-        host_function_gas_costs::*, read_reg_as_service_id_or_caller, resolve_service_to_mutate,
-        HostCallResult, HostCallReturnCode,
+        host_function_gas_costs::*, read_memory_range, read_reg_as_service_id_or_caller,
+        resolve_service_to_mutate, HostCallResult, HostCallReturnCode,
     },
     macros::*,
 };
@@ -110,24 +110,14 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
             if vm.read_reg(11) == BLESS_KEEP_CURRENT {
                 (x.partial_state.always_accumulate_services.clone(), false)
             } else {
-                let Ok(always_accumulate_offset) = vm.read_reg_as_mem_address(11) else {
-                    host_call_panic!(gas)
-                };
                 let Ok(always_accumulates_count) = vm.read_reg_as_usize(12) else {
                     host_call_panic!(gas)
                 };
                 let Some(always_accumulate_len) = always_accumulates_count.checked_mul(12) else {
                     host_call_panic!(gas)
                 };
-                if !vm
-                    .memory
-                    .is_address_range_readable(always_accumulate_offset, always_accumulate_len)
-                {
-                    host_call_panic!(gas)
-                }
-                let Ok(always_accumulate_services_data) = vm
-                    .memory
-                    .read_bytes(always_accumulate_offset, always_accumulate_len)
+                let Some(always_accumulate_services_data) =
+                    read_memory_range(&vm.memory, vm.read_reg(11), always_accumulate_len)
                 else {
                     host_call_panic!(gas)
                 };
@@ -298,18 +288,12 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
         let Some(validator_keys_size) = validator_count.checked_mul(PUBLIC_KEY_SIZE) else {
             host_call_panic!(gas)
         };
-        let validator_keys_offset = match vm.read_reg_as_mem_address(7) {
-            Ok(offset) => offset,
-            // The empty range of `z = 0` is readable at any offset, and `z = 0` returns HUH below
-            Err(_) if validator_keys_size == 0 => 0,
-            Err(_) => host_call_panic!(gas),
-        };
-        if !vm
-            .memory
-            .is_address_range_readable(validator_keys_offset, validator_keys_size)
-        {
+        // `z = 0` reads the empty range, which is readable at any offset, and returns HUH below
+        let Some(validator_keys_octets) =
+            read_memory_range(&vm.memory, vm.read_reg(7), validator_keys_size)
+        else {
             host_call_panic!(gas)
-        }
+        };
 
         // --- Check Validator Count (Err: HUH)
 
@@ -326,9 +310,6 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
 
         // --- OK
 
-        let validator_keys_octets = vm
-            .memory
-            .read_bytes(validator_keys_offset, validator_keys_size)?;
         let new_validator_keys = validator_keys_octets
             .as_chunks::<PUBLIC_KEY_SIZE>()
             .0
@@ -1346,16 +1327,9 @@ impl<S: HostStateProvider> AccumulateHostFunction<S> {
 
         // --- Read from Memory (Err: Panic)
 
-        let Ok(offset) = vm.read_reg_as_mem_address(8) else {
-            host_call_panic!(gas)
-        };
-        if !vm
-            .memory
-            .is_address_range_readable(offset, preimage_size as usize)
-        {
-            host_call_panic!(gas)
-        }
-        let Ok(preimage_data) = vm.memory.read_bytes(offset, preimage_size as usize) else {
+        let Some(preimage_data) =
+            read_memory_range(&vm.memory, vm.read_reg(8), preimage_size as usize)
+        else {
             host_call_panic!(gas)
         };
 

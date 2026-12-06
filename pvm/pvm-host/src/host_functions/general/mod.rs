@@ -5,8 +5,8 @@ use crate::{
     context::InvocationContext,
     error::HostCallError,
     host_functions::{
-        host_function_gas_costs::*, read_reg_as_service_id_or_caller, resolve_service_to_mutate,
-        HostCallResult, HostCallReturnCode,
+        host_function_gas_costs::*, read_memory_range, read_reg_as_service_id_or_caller,
+        resolve_service_to_mutate, writable_memory_offset, HostCallResult, HostCallReturnCode,
     },
     macros::*,
 };
@@ -154,9 +154,6 @@ impl<S: HostStateProvider> GeneralHostFunction<S> {
 
         // --- Check Memory Write Access (Err: Panic)
 
-        let Ok(buf_offset) = vm.read_reg_as_mem_address(7) else {
-            host_call_panic!(gas)
-        };
         let data_read_offset = vm
             .read_reg_as_usize(8)
             .unwrap_or(data.len())
@@ -167,12 +164,10 @@ impl<S: HostStateProvider> GeneralHostFunction<S> {
             .unwrap_or(min_data_read_size)
             .min(min_data_read_size);
 
-        if !vm
-            .memory
-            .is_address_range_writable(buf_offset, data_read_size)
-        {
+        let Some(buf_offset) = writable_memory_offset(&vm.memory, vm.read_reg(7), data_read_size)
+        else {
             host_call_panic!(gas)
-        }
+        };
 
         // --- OK
 
@@ -336,12 +331,10 @@ impl<S: HostStateProvider> GeneralHostFunction<S> {
             .unwrap_or(min_lookup_size)
             .min(min_lookup_size);
 
-        let Ok(buf_offset) = vm.read_reg_as_mem_address(9) else {
+        let Some(buf_offset) = writable_memory_offset(&vm.memory, vm.read_reg(9), lookup_size)
+        else {
             host_call_panic!(gas)
         };
-        if !vm.memory.is_address_range_writable(buf_offset, lookup_size) {
-            host_call_panic!(gas)
-        }
 
         // --- OK
 
@@ -377,20 +370,9 @@ impl<S: HostStateProvider> GeneralHostFunction<S> {
 
         // --- Read from Memory (Err: Panic)
 
-        let Ok(key_offset) = vm.read_reg_as_mem_address(8) else {
+        let Some(storage_key) = read_mem_octets(vm, 8, 9) else {
             host_call_panic!(gas)
         };
-        let Ok(key_size) = vm.read_reg_as_usize(9) else {
-            host_call_panic!(gas)
-        };
-
-        if !vm.memory.is_address_range_readable(key_offset, key_size) {
-            host_call_panic!(gas)
-        }
-        let Ok(storage_key) = vm.memory.read_bytes(key_offset, key_size) else {
-            host_call_panic!(gas)
-        };
-        let storage_key = Octets::from_vec(storage_key);
 
         // --- Check Storage Entry (Err: NONE)
 
@@ -417,12 +399,9 @@ impl<S: HostStateProvider> GeneralHostFunction<S> {
 
         // --- Additionally Check Memory Write Access (Err: Panic)
 
-        let Ok(buf_offset) = vm.read_reg_as_mem_address(10) else {
+        let Some(buf_offset) = writable_memory_offset(&vm.memory, vm.read_reg(10), read_len) else {
             host_call_panic!(gas)
         };
-        if !vm.memory.is_address_range_writable(buf_offset, read_len) {
-            host_call_panic!(gas)
-        }
 
         // --- OK
 
@@ -598,15 +577,10 @@ impl<S: HostStateProvider> GeneralHostFunction<S> {
             Err(_) => info_blob_len_minus_offset,
         };
 
-        let Ok(buf_offset) = vm.read_reg_as_mem_address(8) else {
+        let Some(buf_offset) = writable_memory_offset(&vm.memory, vm.read_reg(8), info_write_len)
+        else {
             host_call_panic!(gas)
         };
-        if !vm
-            .memory
-            .is_address_range_writable(buf_offset, info_write_len)
-        {
-            host_call_panic!(gas)
-        }
 
         // --- OK
 
@@ -624,15 +598,5 @@ impl<S: HostStateProvider> GeneralHostFunction<S> {
 /// Returns `None` if they are not readable. The empty range of size 0 is readable at any offset.
 fn read_mem_octets(vm: &VMState, offset_index: RegIndex, size_index: RegIndex) -> Option<Octets> {
     let size = vm.read_reg_as_usize(size_index).ok()?;
-    if size == 0 {
-        return Some(Octets::default());
-    }
-    let offset = vm.read_reg_as_mem_address(offset_index).ok()?;
-    if !vm.memory.is_address_range_readable(offset, size) {
-        return None;
-    }
-    vm.memory
-        .read_bytes(offset, size)
-        .ok()
-        .map(Octets::from_vec)
+    read_memory_range(&vm.memory, vm.read_reg(offset_index), size).map(Octets::from_vec)
 }

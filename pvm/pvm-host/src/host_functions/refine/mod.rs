@@ -5,7 +5,8 @@ use crate::{
     context::InvocationContext,
     error::HostCallError,
     host_functions::{
-        host_function_gas_costs::*, HostCallResult, HostCallReturnCode, InnerPVMResultConstant::*,
+        host_function_gas_costs::*, read_memory_range, writable_memory_offset, HostCallResult,
+        HostCallReturnCode, InnerPVMResultConstant::*,
     },
     inner_vm::{InnerPVM, ProgramModule},
     macros::*,
@@ -87,12 +88,10 @@ impl<S: HostStateProvider> RefineHostFunction<S> {
             .unwrap_or(min_preimage_len)
             .min(min_preimage_len);
 
-        let Ok(buf_offset) = vm.read_reg_as_mem_address(9) else {
+        let Some(buf_offset) = writable_memory_offset(&vm.memory, vm.read_reg(9), lookup_size)
+        else {
             host_call_panic!(gas)
         };
-        if !vm.memory.is_address_range_writable(buf_offset, lookup_size) {
-            host_call_panic!(gas)
-        }
 
         // --- OK
 
@@ -119,18 +118,12 @@ impl<S: HostStateProvider> RefineHostFunction<S> {
 
         // --- Read from Memory (Err: Panic)
 
-        let Ok(offset) = vm.read_reg_as_mem_address(7) else {
-            host_call_panic!(gas)
-        };
         let export_size = vm
             .read_reg_as_usize(8)
             .unwrap_or(SEGMENT_SIZE)
             .min(SEGMENT_SIZE);
-
-        if !vm.memory.is_address_range_readable(offset, export_size) {
-            host_call_panic!(gas)
-        }
-        let Ok(data_segment_octets) = vm.memory.read_bytes(offset, export_size) else {
+        let Some(data_segment_octets) = read_memory_range(&vm.memory, vm.read_reg(7), export_size)
+        else {
             host_call_panic!(gas)
         };
 
@@ -182,7 +175,11 @@ impl<S: HostStateProvider> RefineHostFunction<S> {
 
         let program = match mode {
             0 => {
-                let Some(program) = read_memory_range(vm, vm.read_reg(8), vm.read_reg(9)) else {
+                let Some(program) = vm
+                    .read_reg_as_usize(9)
+                    .ok()
+                    .and_then(|size| read_memory_range(&vm.memory, vm.read_reg(8), size))
+                else {
                     host_call_panic!(gas)
                 };
                 program
@@ -292,19 +289,13 @@ impl<S: HostStateProvider> RefineHostFunction<S> {
 
         // --- Check HostVM Memory Write Access (Err: Panic)
 
-        let Ok(memory_offset) = vm.read_reg_as_mem_address(8) else {
-            host_call_panic!(gas)
-        };
         let Ok(data_size) = vm.read_reg_as_usize(10) else {
             host_call_panic!(gas)
         };
-
-        if !vm
-            .memory
-            .is_address_range_writable(memory_offset, data_size)
-        {
+        let Some(memory_offset) = writable_memory_offset(&vm.memory, vm.read_reg(8), data_size)
+        else {
             host_call_panic!(gas)
-        }
+        };
 
         // --- Check InnerVM Id (Err: WHO)
 
@@ -317,13 +308,7 @@ impl<S: HostStateProvider> RefineHostFunction<S> {
 
         // --- Check InnerVM Memory Read Access (Err: OOB)
 
-        let Ok(inner_memory_offset) = vm.read_reg_as_mem_address(9) else {
-            continue_oob!(gas)
-        };
-        if !inner_memory.is_address_range_readable(inner_memory_offset, data_size) {
-            continue_oob!(gas)
-        }
-        let Ok(data) = inner_memory.read_bytes(inner_memory_offset, data_size) else {
+        let Some(data) = read_memory_range(inner_memory, vm.read_reg(9), data_size) else {
             continue_oob!(gas)
         };
 
@@ -347,19 +332,10 @@ impl<S: HostStateProvider> RefineHostFunction<S> {
 
         // --- Check HostVM Memory Read Access (Err: Panic)
 
-        let Ok(memory_offset) = vm.read_reg_as_mem_address(8) else {
-            host_call_panic!(gas)
-        };
         let Ok(data_size) = vm.read_reg_as_usize(10) else {
             host_call_panic!(gas)
         };
-        if !vm
-            .memory
-            .is_address_range_readable(memory_offset, data_size)
-        {
-            host_call_panic!(gas)
-        }
-        let Ok(data) = vm.memory.read_bytes(memory_offset, data_size) else {
+        let Some(data) = read_memory_range(&vm.memory, vm.read_reg(8), data_size) else {
             host_call_panic!(gas)
         };
 
@@ -374,16 +350,15 @@ impl<S: HostStateProvider> RefineHostFunction<S> {
 
         // --- Check InnerVM Memory Write Access (Err: OOB)
 
-        let Ok(inner_memory_offset) = vm.read_reg_as_mem_address(9) else {
+        let Some(inner_memory_offset) =
+            writable_memory_offset(inner_memory_mut, vm.read_reg(9), data_size)
+        else {
             continue_oob!(gas)
         };
-        if !inner_memory_mut.is_address_range_writable(inner_memory_offset, data_size) {
-            continue_oob!(gas)
-        }
 
         // --- OK (with OOB check)
 
-        let Ok(_) = inner_memory_mut.write_bytes(inner_memory_offset as MemAddress, &data) else {
+        let Ok(_) = inner_memory_mut.write_bytes(inner_memory_offset, &data) else {
             continue_oob!(gas)
         };
         continue_ok!(gas)
@@ -688,16 +663,4 @@ impl<S: HostStateProvider> RefineHostFunction<S> {
 fn read_hash(vm: &VMState, offset_reg_index: RegIndex) -> Option<Hash32> {
     let offset = vm.read_reg_as_mem_address(offset_reg_index).ok()?;
     vm.memory.read_bytes_fixed(offset).ok().map(Hash32::new)
-}
-
-/// Reads `size` octets of memory from `offset`, or returns `None` when the range is not readable.
-///
-/// An empty range is readable at any offset.
-fn read_memory_range(vm: &VMState, offset: RegValue, size: RegValue) -> Option<Vec<u8>> {
-    if size == 0 {
-        return Some(Vec::new());
-    }
-    let offset = MemAddress::try_from(offset).ok()?;
-    let size = usize::try_from(size).ok()?;
-    vm.memory.read_bytes(offset, size).ok()
 }

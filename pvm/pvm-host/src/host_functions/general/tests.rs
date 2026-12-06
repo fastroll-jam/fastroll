@@ -6,7 +6,9 @@ use crate::{
     host_functions::{
         general::GeneralHostFunction,
         host_function_gas_costs::*,
-        test_utils::{InvocationContextBuilder, MockStateManager, VMStateBuilder},
+        test_utils::{
+            InvocationContextBuilder, MockStateManager, VMStateBuilder, OFFSET_BEYOND_MEMORY,
+        },
         HostCallResult, HostCallReturnCode,
     },
 };
@@ -1094,6 +1096,25 @@ mod fetch_tests {
         assert_eq!(res, fixture.host_call_result_panic());
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_fetch_empty_range_at_offset_beyond_memory() -> Result<(), Box<dyn Error>> {
+        let mut fixture = FetchTestFixture::from_data_id(0);
+        fixture.regs.fetch_length = 0;
+        let vm = fixture
+            .prepare_vm_builder()?
+            .with_reg(7, OFFSET_BEYOND_MEMORY)
+            .build();
+        let mut context = fixture.prepare_is_authorized_invocation_context()?;
+
+        let res = GeneralHostFunction::<MockStateManager>::host_fetch(&vm, &mut context)?;
+        assert_eq!(res.exit_reason, ExitReason::Continue);
+        assert_eq!(
+            res.vm_change.r7_write,
+            Some(fixture.chain_params_encoded.len() as RegValue)
+        );
+        Ok(())
+    }
 }
 
 mod lookup_tests {
@@ -1420,6 +1441,40 @@ mod lookup_tests {
         )
         .await?;
         assert_eq!(res, fixture.host_call_result_panic());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_lookup_empty_range_at_offset_beyond_memory() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        let fixture = LookupTestFixture {
+            preimages_read_size: 0,
+            ..Default::default()
+        };
+        let vm = fixture
+            .prepare_vm_builder()?
+            .with_reg(7, fixture.accumulate_host)
+            .with_reg(9, OFFSET_BEYOND_MEMORY)
+            .with_mem_readable_range(fixture.mem_readable_range.clone())?
+            .build();
+        let state_provider =
+            Arc::new(fixture.prepare_state_provider(Some(fixture.accumulate_host)));
+        let mut context = fixture
+            .prepare_invocation_context(state_provider.clone())
+            .await?;
+
+        let res = GeneralHostFunction::<MockStateManager>::host_lookup(
+            fixture.accumulate_host,
+            &vm,
+            state_provider,
+            &mut context,
+        )
+        .await?;
+        assert_eq!(res.exit_reason, ExitReason::Continue);
+        assert_eq!(
+            res.vm_change.r7_write,
+            Some(fixture.preimages_data_len as RegValue)
+        );
         Ok(())
     }
 }
@@ -1783,6 +1838,76 @@ mod read_tests {
         )
         .await?;
         assert_eq!(res, fixture.host_call_result_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_read_empty_key_at_offset_beyond_memory() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        // No entry has the empty key
+        let fixture = ReadTestFixture {
+            storage_key_size: 0,
+            ..Default::default()
+        };
+        let vm = fixture
+            .prepare_vm_builder()?
+            .with_reg(7, u64::MAX)
+            .with_reg(8, OFFSET_BEYOND_MEMORY)
+            .with_empty_mem()
+            .with_mem_writable_range(fixture.mem_writable_range.clone())?
+            .build();
+        let state_provider =
+            Arc::new(fixture.prepare_state_provider(Some(fixture.accumulate_host)));
+        let mut context = fixture
+            .prepare_invocation_context(state_provider.clone())
+            .await?;
+
+        let res = GeneralHostFunction::<MockStateManager>::host_read(
+            fixture.accumulate_host,
+            &vm,
+            state_provider,
+            &mut context,
+        )
+        .await?;
+        assert_eq!(res, fixture.host_call_result_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_read_empty_range_at_offset_beyond_memory() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        let fixture = ReadTestFixture {
+            storage_read_size: 0,
+            ..Default::default()
+        };
+        let vm = fixture
+            .prepare_vm_builder()?
+            .with_reg(7, u64::MAX)
+            .with_reg(10, OFFSET_BEYOND_MEMORY)
+            .with_mem_data(
+                fixture.storage_key_mem_offset,
+                fixture.storage_key.as_slice(),
+            )?
+            .with_mem_readable_range(fixture.mem_readable_range.clone())?
+            .build();
+        let state_provider =
+            Arc::new(fixture.prepare_state_provider(Some(fixture.accumulate_host)));
+        let mut context = fixture
+            .prepare_invocation_context(state_provider.clone())
+            .await?;
+
+        let res = GeneralHostFunction::<MockStateManager>::host_read(
+            fixture.accumulate_host,
+            &vm,
+            state_provider,
+            &mut context,
+        )
+        .await?;
+        assert_eq!(res.exit_reason, ExitReason::Continue);
+        assert_eq!(
+            res.vm_change.r7_write,
+            Some(fixture.storage_data_len as RegValue)
+        );
         Ok(())
     }
 }
@@ -2729,6 +2854,36 @@ mod info_tests {
         )
         .await?;
         assert_eq!(res, InfoTestFixture::host_call_result_panic());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_info_empty_range_at_offset_beyond_memory() -> Result<(), Box<dyn Error>> {
+        let fixture = InfoTestFixture {
+            info_length: 0,
+            ..Default::default()
+        };
+        let vm = fixture
+            .prepare_vm_builder()?
+            .with_reg(8, OFFSET_BEYOND_MEMORY)
+            .build();
+        let state_provider = Arc::new(fixture.prepare_state_provider());
+        let mut context = fixture
+            .prepare_invocation_context(state_provider.clone())
+            .await?;
+
+        let res = GeneralHostFunction::<MockStateManager>::host_info(
+            fixture.accumulate_host,
+            &vm,
+            state_provider,
+            &mut context,
+        )
+        .await?;
+        assert_eq!(res.exit_reason, ExitReason::Continue);
+        assert_eq!(
+            res.vm_change.r7_write,
+            fixture.host_call_result_successful().vm_change.r7_write
+        );
         Ok(())
     }
 
