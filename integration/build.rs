@@ -30,22 +30,10 @@ struct FuzzCampaign {
 
 /// jam-fuzzing campaigns whose traces run as block-import conformance tests under their chain spec.
 const FUZZ_CAMPAIGNS: &[FuzzCampaign] = &[FuzzCampaign {
-    gp_version: "0.8.0",
+    gp_version: "0.8.1",
     chain_spec: "tiny",
-    ignored_reason: Some(FOLLOWS_GP_0_8_0),
+    ignored_reason: None,
 }];
-
-/// Reason of the jam-fuzzing 0.8.0 traces, which follow the GP 0.8.0 encodings, keys and host calls.
-const FOLLOWS_GP_0_8_0: &str =
-    "Trace follows GP 0.8.0, whose encodings, Bandersnatch keys and host calls differ from GP 0.8.1";
-
-/// Reason of the traces whose services call `bless` from a non-manager service.
-const BLESS_FROM_NON_MANAGER: &str =
-    "GP deviation, bless from a non-manager service is accepted where GP #519 and #558 return HUH";
-
-/// Reason of the traces whose epoch mark nulls an offender with zeros, a GP 0.8.0 rule that FastRoll no longer follows.
-const OFFENDER_NULLED_WITH_ZEROS: &str =
-    "Trace follows GP 0.8.0 and nulls the Ed25519 key of an offender with zeros in the epoch mark, where the post-0.8.0 GP change #543 uses `0x02` followed by zeros";
 
 /// Block-import trace groups generated as ignored tests, with the reason.
 /// A group is a `traces/<group>` directory of jam-test-vectors.
@@ -53,18 +41,7 @@ const IGNORED_TRACE_GROUPS: &[(&str, &str)] = &[];
 
 /// jam-fuzzing traces generated as ignored tests, with the reason.
 /// e.g. a trace retired in `NEWS.md`, or one that deviates from the GP, follows a GP change made after the GP version of its campaign, or predates one that FastRoll implements.
-const RETIRED_TRACES: &[(&str, &str)] = &[
-    ("1792930781_9679", OFFENDER_NULLED_WITH_ZEROS),
-    ("1792932603_4435", OFFENDER_NULLED_WITH_ZEROS),
-    ("1793100116_7584", OFFENDER_NULLED_WITH_ZEROS),
-    ("1793273901_5625", BLESS_FROM_NON_MANAGER),
-    ("1793276945_1198", BLESS_FROM_NON_MANAGER),
-    ("1793281522_5703", BLESS_FROM_NON_MANAGER),
-    ("1793732420_2880", BLESS_FROM_NON_MANAGER),
-    ("1793732768_5752", BLESS_FROM_NON_MANAGER),
-    ("1793788758_6079", BLESS_FROM_NON_MANAGER),
-    ("1793812108_4843", BLESS_FROM_NON_MANAGER),
-];
+const RETIRED_TRACES: &[(&str, &str)] = &[];
 
 fn find_reason(reasons: &[(&'static str, &'static str)], name: &str) -> Option<&'static str> {
     reasons
