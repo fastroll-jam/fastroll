@@ -69,6 +69,22 @@ impl<S: HostStateProvider> Default for AccumulateResult<S> {
     }
 }
 
+impl<S: HostStateProvider> AccumulateResult<S> {
+    /// Discards the result, except for its gas usage and its provided preimages.
+    /// The partial state at the start of the `Δ*` round replaces the posterior partial state.
+    ///
+    /// Represents the function `N` of the GP.
+    fn discard(self, round_start_partial_state: AccumulatePartialState<S>) -> Self {
+        Self {
+            partial_state: round_start_partial_state,
+            gas_used: self.gas_used,
+            provided_preimages: self.provided_preimages,
+            accumulate_host: self.accumulate_host,
+            ..Default::default()
+        }
+    }
+}
+
 pub struct AccumulateInvocation<S> {
     _phantom: PhantomData<S>,
 }
@@ -276,7 +292,9 @@ impl<S: HostStateProvider> AccumulateInvocation<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::{add_code_preimage, trap_program_filled_with_metadata};
+    use crate::test_utils::{
+        accumulate_program_yielding_hash, add_code_preimage, trap_program_filled_with_metadata,
+    };
     use fr_pvm_types::invoke_args::AccumulateInputs;
     use fr_state::{
         test_utils::init_db_and_manager,
@@ -287,8 +305,9 @@ mod tests {
     const NO_CODE_SERVICE: ServiceId = 1;
     const PANICKING_SERVICE: ServiceId = 2;
     const OVERSIZED_CODE_SERVICE: ServiceId = 3;
+    const YIELDING_SERVICE: ServiceId = 4;
 
-    /// Creates a state manager with a service without code, one whose code panics, and one whose code exceeds `W_C`.
+    /// Creates a state manager with a service without code, one whose code panics, one whose code exceeds `W_C`, and one whose code halts and yields a hash.
     /// Each has a regular balance of 100 and a supervisor balance of 200.
     async fn state_manager_with_services(
         temp_dir: &tempfile::TempDir,
@@ -297,16 +316,22 @@ mod tests {
         state_manager
             .add_epoch_entropy(EpochEntropy::default())
             .await?;
-        for (service_id, code_len) in [
+        for (service_id, code) in [
             (NO_CODE_SERVICE, None),
-            (PANICKING_SERVICE, Some(100)),
-            (OVERSIZED_CODE_SERVICE, Some(MAX_SERVICE_CODE_SIZE + 1)),
+            (
+                PANICKING_SERVICE,
+                Some(trap_program_filled_with_metadata(100)?),
+            ),
+            (
+                OVERSIZED_CODE_SERVICE,
+                Some(trap_program_filled_with_metadata(
+                    MAX_SERVICE_CODE_SIZE + 1,
+                )?),
+            ),
+            (YIELDING_SERVICE, Some(accumulate_program_yielding_hash()?)),
         ] {
-            let code_hash = match code_len {
-                Some(code_len) => {
-                    let code = trap_program_filled_with_metadata(code_len)?;
-                    add_code_preimage(&state_manager, service_id, code).await?
-                }
+            let code_hash = match code {
+                Some(code) => add_code_preimage(&state_manager, service_id, code).await?,
                 None => Hash32::default(),
             };
             state_manager
@@ -360,8 +385,13 @@ mod tests {
         let temp_dir = tempfile::tempdir()?;
         let state_manager = state_manager_with_services(&temp_dir).await?;
 
-        // The received amounts and `w` hold without code to run, and after a panic
-        for accumulate_host in [NO_CODE_SERVICE, PANICKING_SERVICE, OVERSIZED_CODE_SERVICE] {
+        // The received amounts and `w` hold without code to run, after a panic, and after a regular halt
+        for accumulate_host in [
+            NO_CODE_SERVICE,
+            PANICKING_SERVICE,
+            OVERSIZED_CODE_SERVICE,
+            YIELDING_SERVICE,
+        ] {
             for (transfers, expected_balances, is_modified) in [
                 (vec![], (100, 200), false),
                 (vec![(AccountBalance::Regular, 0)], (100, 200), true),
@@ -389,6 +419,10 @@ mod tests {
                 assert_eq!(
                     result.modified_service_ids,
                     BTreeSet::from_iter(is_modified.then_some(accumulate_host))
+                );
+                assert_eq!(
+                    result.yielded_accumulate_hash.is_some(),
+                    accumulate_host == YIELDING_SERVICE
                 );
             }
         }
