@@ -231,6 +231,7 @@ impl<S: HostStateProvider> AccumulateHostContext<S> {
             next_new_service_id: Self::initialize_new_service_id(
                 state_provider,
                 &partial_state,
+                &modified_service_ids,
                 accumulate_host,
                 curr_entropy.clone(),
                 timeslot_index,
@@ -250,6 +251,7 @@ impl<S: HostStateProvider> AccumulateHostContext<S> {
     async fn initialize_new_service_id(
         state_provider: Arc<S>,
         partial_state: &AccumulatePartialState<S>,
+        modified_service_ids: &BTreeSet<ServiceId>,
         accumulate_host: ServiceId,
         entropy: EntropyHash,
         timeslot_index: TimeslotIndex,
@@ -267,7 +269,11 @@ impl<S: HostStateProvider> AccumulateHostContext<S> {
             .checked_add(s)
             .ok_or(HostCallError::ServiceIdOverflow)?;
         let new_service_id = partial_state
-            .check(state_provider, initial_check_id as ServiceId)
+            .check(
+                state_provider,
+                modified_service_ids,
+                initial_check_id as ServiceId,
+            )
             .await?;
         Ok(new_service_id)
     }
@@ -297,7 +303,11 @@ impl<S: HostStateProvider> AccumulateHostContext<S> {
         };
         self.next_new_service_id = self
             .partial_state
-            .check(state_provider, bump(self.next_new_service_id))
+            .check(
+                state_provider,
+                &self.modified_service_ids,
+                bump(self.next_new_service_id),
+            )
             .await?;
         Ok(())
     }

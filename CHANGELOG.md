@@ -45,6 +45,7 @@ Notable changes to FastRoll, per release. The format is based on [Keep a Changel
 - Validate the points of Bandersnatch signatures and public keys against the prime subgroup, as the Bandersnatch VRF specification requires, and put the padding point in the ring for the identity key
 - Put the padding point in the ring for a Bandersnatch key outside the prime subgroup, which has no corresponding Bandersnatch point
 - Remove an ejected account that was modified earlier in the same block, instead of keeping it
+- Keep the id of a service ejected in the same accumulate invocation out of the new service ids, as `check` of the GP tests the accounts at its start
 
 ## [0.2.0] - 2026-11-29
 

@@ -3041,6 +3041,21 @@ mod eject_tests {
         Ok(())
     }
 
+    /// Prepares the VM state of a `new` funded by the accumulate host, whose parameters in the memory are all 0.
+    fn new_with_zero_params_vm(
+        desired_service_id_reg: RegValue,
+    ) -> Result<VMState, Box<dyn Error>> {
+        let params_offset = (INIT_ZONE_SIZE + PAGE_SIZE) as MemAddress;
+        Ok(VMStateBuilder::builder()
+            .with_gas_counter(100_000)
+            .with_reg(7, RegValue::MAX)
+            .with_reg(8, desired_service_id_reg)
+            .with_reg(10, params_offset)
+            .with_empty_mem()
+            .with_mem_readable_range(params_offset..params_offset + 60)?
+            .build())
+    }
+
     /// Asserts that the partial state holds the removal of `service_id`, which the state commit applies.
     fn assert_removed(context: &InvocationContext<MockStateManager>, service_id: ServiceId) {
         let status = context
@@ -3218,21 +3233,11 @@ mod eject_tests {
         .await?
         .with_registrar_service(ACCUMULATE_HOST)
         .build();
-        // All parameters of the new account are 0
-        let params_offset = (INIT_ZONE_SIZE + PAGE_SIZE) as MemAddress;
-        let vm = VMStateBuilder::builder()
-            .with_gas_counter(100_000)
-            .with_reg(7, RegValue::MAX)
-            .with_reg(8, fixture.ejected_service)
-            .with_reg(10, params_offset)
-            .with_empty_mem()
-            .with_mem_readable_range(params_offset..params_offset + 60)?
-            .build();
 
         transfer_nothing_to_ejected_service(state_provider.clone(), &mut context).await?;
         fixture.eject(state_provider.clone(), &mut context).await?;
         let res = AccumulateHostFunction::<MockStateManager>::host_new(
-            &vm,
+            &new_with_zero_params_vm(fixture.ejected_service.into())?,
             state_provider.clone(),
             &mut context,
             CURR_TIMESLOT_INDEX,
@@ -3256,6 +3261,44 @@ mod eject_tests {
                 .as_ref()
                 .map(|metadata| metadata.created_at),
             Some(CURR_TIMESLOT_INDEX)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_new_service_id_skips_service_ejected_in_same_invocation(
+    ) -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        let next_new_service_id = MIN_PUBLIC_SERVICE_ID;
+        // The id after the next one, which is free again in the partial state after `eject`
+        let ejected_service = next_new_service_id + 42;
+        let fixture = EjectTestFixture {
+            ejected_service_reg: ejected_service.into(),
+            ejected_service,
+            ..Default::default()
+        };
+        let state_provider = Arc::new(fixture.prepare_state_provider());
+        let mut context = InvocationContextBuilder::accumulate_context_builder_default(
+            state_provider.clone(),
+            ACCUMULATE_HOST,
+        )
+        .await?
+        .with_next_new_service_id(next_new_service_id)
+        .build();
+
+        fixture.eject(state_provider.clone(), &mut context).await?;
+        let res = AccumulateHostFunction::<MockStateManager>::host_new(
+            &new_with_zero_params_vm(RegValue::MAX)?,
+            state_provider,
+            &mut context,
+            CURR_TIMESLOT_INDEX,
+        )
+        .await?;
+
+        assert_eq!(res.vm_change.r7_write, Some(next_new_service_id.into()));
+        assert_eq!(
+            context.get_accumulate_x().unwrap().next_new_service_id,
+            ejected_service + 1
         );
         Ok(())
     }

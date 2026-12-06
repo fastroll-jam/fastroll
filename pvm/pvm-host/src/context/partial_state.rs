@@ -14,7 +14,7 @@ use fr_state::{
     },
 };
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     future::Future,
     hash::Hash,
     marker::PhantomData,
@@ -1336,22 +1336,24 @@ impl<S: HostStateProvider> AccumulatePartialState<S> {
         })
     }
 
-    /// Checks the next available new service ID from the prior (clean) partial state
-    /// copied at the beginning of the current parallel accumulation batch.
+    /// Finds the first service id from `service_id` on that no account held at the start of the accumulate invocation (GP `check`).
     ///
-    /// This check is local to a single-service accumulation.
+    /// An id that the invocation ejected is in the modified services `w`, so it stays taken.
+    /// An id that the invocation created is taken as well.
     pub(crate) async fn check(
         &self,
         state_provider: Arc<S>,
+        modified_service_ids: &BTreeSet<ServiceId>,
         service_id: ServiceId,
     ) -> Result<ServiceId, PartialStateError> {
         let mut check_id = service_id;
         loop {
-            if !self
-                .accounts_sandbox
-                .account_exists_effective(state_provider.clone(), check_id)
-                .await?
-            {
+            let is_taken = modified_service_ids.contains(&check_id)
+                || self
+                    .accounts_sandbox
+                    .account_exists_effective(state_provider.clone(), check_id)
+                    .await?;
+            if !is_taken {
                 return Ok(check_id);
             }
             let s = MIN_PUBLIC_SERVICE_ID as u64;
