@@ -9,7 +9,7 @@ use fr_asn_types::{
     },
 };
 use fr_block::{header_db::BlockHeaderDB, types::block::BlockHeader};
-use fr_common::{workloads::WorkReport, Hash32, LookupsKey, Octets, ServiceId};
+use fr_common::{workloads::WorkReport, Hash32, LookupsKey, Octets, PreimagesKey, ServiceId};
 use fr_pvm_invocation::accumulate::utils::collect_accumulatable_reports;
 use fr_state::{
     cache::StateMut,
@@ -34,8 +34,10 @@ use fr_transition::{
         timeslot::transition_timeslot,
     },
 };
-use futures::future::join_all;
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    sync::Arc,
+};
 
 #[allow(dead_code)]
 struct AccumulateTest;
@@ -268,71 +270,88 @@ impl StateTransitionTest for AccumulateTest {
         let curr_acc_history = state_manager.get_accumulate_history().await?;
         let curr_privileged_services = state_manager.get_privileged_services().await?;
         let curr_onchain_stats = state_manager.get_onchain_statistics().await?;
-        // Iterate on post state accounts from the test case so that we can get the full list of
-        // account storage/preimages items.
-        let curr_accounts = join_all(test_case_post_state.accounts.iter().map(|s| async {
-            let curr_metadata = AsnServiceInfo::from(
-                state_manager
-                    .get_account_metadata(s.id)
-                    .await
-                    .unwrap()
-                    .unwrap(),
-            );
+        // A state key holds only a hash of the item key, so the harness cannot list the accounts and their items.
+        // It reads the ids and the keys of the prior and the expected posterior accounts, so that it also finds what the transition should have removed.
+        // It cannot see an account that the transition adds in excess.
+        let mut prior_and_expected_accounts = BTreeMap::<ServiceId, Vec<&AsnAccount>>::new();
+        for account in pre_state
+            .accounts
+            .iter()
+            .chain(&test_case_post_state.accounts)
+        {
+            prior_and_expected_accounts
+                .entry(account.id)
+                .or_default()
+                .push(&account.data);
+        }
 
-            let curr_storage_entries = join_all(s.data.storage.iter().map(|e| async {
-                // Get the key from the post-state
-                let key = Octets::from_vec(e.key.0.clone());
-                // Get the posterior storage value
-                let storage_entry = state_manager
-                    .get_account_storage_entry(s.id, &key)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                AsnStorageMapEntry::from(StorageMapEntry {
-                    key,
-                    data: storage_entry,
-                })
-            }))
-            .await;
-            let curr_preimages = join_all(s.data.preimage_blobs.iter().map(|e| async {
-                // Get the key from the post-state
-                let key = e.hash.clone();
-                // Get the posterior preimage value
-                let preimage = state_manager
-                    .get_account_preimages_entry(s.id, &key)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                AsnPreimagesMapEntry::from(PreimagesMapEntry {
-                    key,
-                    data: preimage,
-                })
-            }))
-            .await;
-            let curr_lookups = join_all(s.data.preimage_requests.iter().map(|e| async {
-                // Get the key from the post-state
-                let key = LookupsKey::from(e.key.clone());
-                // Get the posterior lookups value
-                let lookups = state_manager
-                    .get_account_lookups_entry(s.id, &key)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                AsnLookupMetaMapEntry::from(LookupMetaMapEntry { key, data: lookups })
-            }))
-            .await;
+        let mut curr_accounts = Vec::with_capacity(test_case_post_state.accounts.len());
+        for (service_id, accounts) in prior_and_expected_accounts {
+            let storage_keys: BTreeSet<Vec<u8>> = accounts
+                .iter()
+                .flat_map(|account| &account.storage)
+                .map(|entry| entry.key.0.clone())
+                .collect();
+            let preimage_keys: BTreeSet<PreimagesKey> = accounts
+                .iter()
+                .flat_map(|account| &account.preimage_blobs)
+                .map(|entry| entry.hash.clone())
+                .collect();
+            let lookups_keys: BTreeSet<LookupsKey> = accounts
+                .iter()
+                .flat_map(|account| &account.preimage_requests)
+                .map(|entry| LookupsKey::from(entry.key.clone()))
+                .collect();
 
-            AsnAccountsMapEntry {
-                id: s.id,
+            let mut curr_storage = vec![];
+            for key in storage_keys.into_iter().map(Octets::from_vec) {
+                if let Some(data) = state_manager
+                    .get_account_storage_entry(service_id, &key)
+                    .await?
+                {
+                    curr_storage.push(AsnStorageMapEntry::from(StorageMapEntry { key, data }));
+                }
+            }
+            let mut curr_preimages = vec![];
+            for key in preimage_keys {
+                if let Some(data) = state_manager
+                    .get_account_preimages_entry(service_id, &key)
+                    .await?
+                {
+                    curr_preimages
+                        .push(AsnPreimagesMapEntry::from(PreimagesMapEntry { key, data }));
+                }
+            }
+            let mut curr_lookups = vec![];
+            for key in lookups_keys {
+                if let Some(data) = state_manager
+                    .get_account_lookups_entry(service_id, &key)
+                    .await?
+                {
+                    curr_lookups.push(AsnLookupMetaMapEntry::from(LookupMetaMapEntry {
+                        key,
+                        data,
+                    }));
+                }
+            }
+
+            let Some(curr_metadata) = state_manager.get_account_metadata(service_id).await? else {
+                assert!(
+                    curr_storage.is_empty() && curr_preimages.is_empty() && curr_lookups.is_empty(),
+                    "removed account keeps items. s={service_id}"
+                );
+                continue;
+            };
+            curr_accounts.push(AsnAccountsMapEntry {
+                id: service_id,
                 data: AsnAccount {
-                    service: curr_metadata,
-                    storage: curr_storage_entries,
+                    service: AsnServiceInfo::from(curr_metadata),
+                    storage: curr_storage,
                     preimage_blobs: curr_preimages,
                     preimage_requests: curr_lookups,
                 },
-            }
-        }))
-        .await;
+            });
+        }
 
         Ok(State {
             slot: curr_timeslot.slot(),
@@ -352,38 +371,7 @@ impl StateTransitionTest for AccumulateTest {
         assert_eq!(post_state.accumulated, test_case_post_state.accumulated);
         assert_eq!(post_state.privileges, test_case_post_state.privileges);
         assert_eq!(post_state.statistics, test_case_post_state.statistics);
-        for (actual, expected) in post_state
-            .accounts
-            .into_iter()
-            .zip(test_case_post_state.accounts)
-        {
-            assert_eq!(actual.id, expected.id);
-            assert_eq!(actual.data.service, expected.data.service);
-            assert_eq!(actual.data.storage.len(), expected.data.storage.len());
-            for (actual_storage, expected_storage) in
-                actual.data.storage.into_iter().zip(expected.data.storage)
-            {
-                assert_eq!(actual_storage.key, expected_storage.key);
-                assert_eq!(actual_storage.value, expected_storage.value);
-            }
-            assert_eq!(
-                actual.data.preimage_blobs.len(),
-                expected.data.preimage_blobs.len()
-            );
-            for (actual_preimages, expected_preimages) in actual
-                .data
-                .preimage_blobs
-                .into_iter()
-                .zip(expected.data.preimage_blobs)
-            {
-                assert_eq!(actual_preimages.hash, expected_preimages.hash);
-                assert_eq!(actual_preimages.blob, expected_preimages.blob);
-            }
-            assert_eq!(
-                actual.data.preimage_requests,
-                expected.data.preimage_requests
-            );
-        }
+        assert_eq!(post_state.accounts, test_case_post_state.accounts);
     }
 }
 
@@ -491,6 +479,10 @@ generate_typed_tests! {
     // The deferred transfer is delivered to its accumulate in the following round.
     transfer_for_live_service_1: "transfer_for_live_service-1.json",
 
+    // A transfer and a work digest for one service arrive in the same round.
+    // The service accumulates the transfer first, so the work digest reads the value that the transfer stored.
+    service_reads_transfers_before_work_digests_1: "service_reads_transfers_before_work_digests-1.json",
+
     // A service ejects a zombie service which has a work digest in the same round.
     // The ejector id is lower than the zombie id. The statistics of the zombie count the digest.
     work_for_service_ejected_in_same_round_low_ejector_1: "work_for_service_ejected_in_same_round_low_ejector-1.json",
@@ -499,6 +491,7 @@ generate_typed_tests! {
     work_for_service_ejected_in_same_round_high_ejector_1: "work_for_service_ejected_in_same_round_high_ejector-1.json",
 
     // A service ejects a zombie service in the round in which a transfer to the zombie arrives.
+    // The transfer waits for the next round, because the ejector supervises the zombie, and then the zombie no longer exists.
     // The ejector id is lower than the zombie id. The statistics of the zombie count the transfer.
     transfer_for_service_ejected_in_same_round_low_ejector_1: "transfer_for_service_ejected_in_same_round_low_ejector-1.json",
 
@@ -521,23 +514,51 @@ generate_typed_tests! {
     // The `transfer` returns `WHO`. Nothing is burned.
     transfer_to_service_ejected_by_sender_eject_first_1: "transfer_to_service_ejected_by_sender_eject_first-1.json",
 
-    // The registrar ejects a zombie service and creates its id again with `new`, in one invocation.
-    // Both host calls succeed. The prior account stays and gets the endowment.
-    // The new account does not reach the state (GP 0.8.0 merge rule).
+    // The supervisor calls `eject` on a live service, which still holds its code request. Rejected.
+    eject_of_live_service_keeps_its_code_request_1: "eject_of_live_service_keeps_its_code_request-1.json",
+
+    // The registrar ejects a zombie service which it supervises, and creates its id again with `new`, in one invocation.
+    // Both host calls succeed. The new account reaches the state with the endowment.
     recreate_ejected_service_1: "recreate_ejected_service-1.json",
 
-    // Same as `recreate_ejected_service-1`, but the zombie accumulates a transfer in the same round.
-    // The prior account stays and gets the transfer and the endowment.
+    // Same as `recreate_ejected_service-1`, but a transfer to the zombie is pending.
+    // It waits while the registrar, the supervisor of the zombie, accumulates.
+    // In the next round it goes to the new account, which then has the transfer and the endowment.
     recreate_ejected_service_that_accumulates_1: "recreate_ejected_service_that_accumulates-1.json",
 
     // Same as `recreate_ejected_service_that_accumulates-1`, but the registrar id is higher than the zombie id.
-    // The own result of the zombie merges first. The prior account stays and gets the transfer and the endowment.
+    // The new account has the transfer and the endowment.
     recreate_ejected_service_by_higher_registrar_1: "recreate_ejected_service_by_higher_registrar-1.json",
 
     // The registrar ejects a zombie service which has a work digest in the same round.
     // In a later round of the same block the registrar creates the id again. The endowment transfer fails.
     // The new account gets the slot of the block as its last accumulation slot.
     recreate_service_ejected_in_earlier_round_1: "recreate_service_ejected_in_earlier_round-1.json",
+
+    // A supervisor and its junior both modify the junior in the same round.
+    // The storage writes and the yield of the junior are discarded, and its gas is still counted.
+    // The change of the supervisor, a `supervisor` host call on the junior, holds.
+    supervisor_modification_discards_junior_results_1: "supervisor_modification_discards_junior_results-1.json",
+
+    // Same as above, but the supervisor modifies only its own account. Nothing is discarded.
+    supervisor_modification_discards_junior_results_control_1: "supervisor_modification_discards_junior_results_control-1.json",
+
+    // A service transfers to itself and to its junior in one block.
+    // The transfer to the junior waits for a round in which the supervisor does not accumulate, and then it arrives.
+    deferred_transfer_to_junior_is_delivered_1: "deferred_transfer_to_junior_is_delivered-1.json",
+
+    // A junior provides a preimage in the round in which its supervisor modifies it.
+    // The results of the junior are discarded, but the preimage reaches the service which requested it.
+    discarded_junior_keeps_provisions_1: "discarded_junior_keeps_provisions-1.json",
+
+    // A junior, which is the registrar, creates a service with an endowment in the round in which its supervisor modifies it.
+    // The new account and the endowment transfer are discarded with the other results of the junior.
+    discarded_junior_creates_no_service_1: "discarded_junior_creates_no_service-1.json",
+
+    // The manager is a junior. In the round in which its supervisor modifies it, it changes the assigner, the designator and the registrar.
+    // In the same round the designator gives its role to another service.
+    // The changes of the manager are discarded, and the change of the designator applies.
+    discarded_manager_privileges_revert_1: "discarded_manager_privileges_revert-1.json",
 
     // `designate` host call with one key less than the minimum validators set size.
     designate_with_invalid_count_1: "designate_with_invalid_count-1.json",

@@ -34,6 +34,7 @@ Notable changes to FastRoll, per release. The format is based on [Keep a Changel
 - [GP v0.8.1] Encode the validator statistics as variable-length naturals, and count preimage octets in 64 bits ([gavofyork/graypaper#564](https://github.com/gavofyork/graypaper/pull/564))
 - [GP v0.8.1] Move to draft 35 of the Bandersnatch VRF specification with the Thin VRF for block seals and entropy source signatures, which changes VRF outputs, ring roots, ticket proofs and the keys derived from seeds, and with them the genesis hash of `node run` ([gavofyork/graypaper#550](https://github.com/gavofyork/graypaper/pull/550))
 - [GP v0.8.1] Add the `compile` host call, which compiles a program into a module that `machine` instantiates and `expunge` can remove, and renumber the host calls from `machine` to `provide` ([gavofyork/graypaper#530](https://github.com/gavofyork/graypaper/pull/530))
+- [GP v0.8.1] Add junior services, whose supervisor may act on them through the accumulate host calls: the supervisor fields of a service account, the `supervisor` host call, the service and balance arguments of `write`, `new`, `upgrade`, `transfer`, `eject`, `query`, `solicit` and `forget`, and the accumulation rules for transfers and results of juniors ([gavofyork/graypaper#539](https://github.com/gavofyork/graypaper/pull/539))
 - Rename the `fuzz` cargo feature to `allow-future-timeslots`, after the wall-clock timeslot check it skips (e.g. `--features "tiny,allow-future-timeslots"`)
 - Fail the build when more than one chain spec feature is enabled, instead of selecting `tiny` over `full`
 
@@ -43,6 +44,7 @@ Notable changes to FastRoll, per release. The format is based on [Keep a Changel
 - Sum the extrinsic octets of a service in 64 bits, since reports of a full spec block can hold more than `2^32` octets for one service
 - Validate the points of Bandersnatch signatures and public keys against the prime subgroup, as the Bandersnatch VRF specification requires, and put the padding point in the ring for the identity key
 - Put the padding point in the ring for a Bandersnatch key outside the prime subgroup, which has no corresponding Bandersnatch point
+- Remove an ejected account that was modified earlier in the same block, instead of keeping it
 
 ## [0.2.0] - 2026-11-29
 
