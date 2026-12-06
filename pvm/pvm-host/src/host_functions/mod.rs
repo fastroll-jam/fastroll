@@ -1,9 +1,15 @@
 use crate::{
-    error::HostCallError, host_functions::host_function_gas_costs::UNKNOWN_HOST_CALL_GAS, macros::*,
+    context::AccumulateHostContext, error::HostCallError,
+    host_functions::host_function_gas_costs::UNKNOWN_HOST_CALL_GAS, macros::*,
 };
-use fr_common::UnsignedGas;
-use fr_pvm_core::state::{state_change::HostCallVMStateChange, vm_state::VMState};
+use fr_common::{ServiceId, UnsignedGas};
+use fr_pvm_core::state::{
+    state_change::HostCallVMStateChange,
+    vm_state::{RegIndex, VMState},
+};
 use fr_pvm_types::{common::RegValue, exit_reason::ExitReason};
+use fr_state::provider::HostStateProvider;
+use std::sync::Arc;
 
 pub mod accumulate;
 pub mod debug;
@@ -106,4 +112,42 @@ pub fn host_unknown(vm: &VMState) -> Result<HostCallResult, HostCallError> {
     let gas = UNKNOWN_HOST_CALL_GAS;
     check_out_of_gas!(vm.gas_counter, gas);
     continue_what!(gas)
+}
+
+/// Resolves the service in register `index` for an accumulate host call that mutates it.
+/// Gives `WHO` if the service doesn't exist, and `HUH` if the accumulate host is neither the service nor its effective supervisor.
+pub(crate) async fn resolve_service_to_mutate<S: HostStateProvider>(
+    vm: &VMState,
+    index: RegIndex,
+    x: &mut AccumulateHostContext<S>,
+    state_provider: Arc<S>,
+) -> Result<Result<ServiceId, HostCallReturnCode>, HostCallError> {
+    let Some(service_id) = read_reg_as_service_id_or_caller(vm, index, x.accumulate_host) else {
+        return Ok(Err(HostCallReturnCode::WHO));
+    };
+    let Some(effective_supervisor) = x
+        .partial_state
+        .accounts_sandbox
+        .effective_supervisor(state_provider, service_id)
+        .await?
+    else {
+        return Ok(Err(HostCallReturnCode::WHO));
+    };
+    if ![service_id, effective_supervisor].contains(&x.accumulate_host) {
+        return Ok(Err(HostCallReturnCode::HUH));
+    }
+    Ok(Ok(service_id))
+}
+
+/// Reads register `index` as the id of a service, where `2^64 − 1` names the service that makes the host call.
+/// Returns `None` for any other value of `2^32` or more, which names no service.
+pub(crate) fn read_reg_as_service_id_or_caller(
+    vm: &VMState,
+    index: RegIndex,
+    caller: ServiceId,
+) -> Option<ServiceId> {
+    if vm.read_reg(index) == RegValue::MAX {
+        return Some(caller);
+    }
+    vm.read_reg_as_service_id(index).ok()
 }

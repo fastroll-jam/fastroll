@@ -27,7 +27,7 @@ use fr_state::{
     },
 };
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     marker::PhantomData,
     sync::Arc,
 };
@@ -153,7 +153,10 @@ impl<S: HostStateProvider> AccumulateHostContextPair<S> {
 
 pub struct NewAccountFields {
     pub code_hash: CodeHash,
+    pub supervisor_service_id: ServiceId,
+    pub supervisor_created_at: TimeslotIndex,
     pub balance: Balance,
+    pub supervisor_balance: Balance,
     pub gas_limit_accumulate: UnsignedGas,
     pub gas_limit_on_transfer: UnsignedGas,
     pub code_lookups_key: LookupsKey,
@@ -178,6 +181,10 @@ pub struct AccumulateHostContext<S: HostStateProvider> {
     pub accumulate_host: ServiceId,
     /// **`u`**: Global state partially copied as an accumulation context
     pub partial_state: AccumulatePartialState<S>,
+    /// **`w`**: Services modified by the accumulation, initially the accumulate host if it receives a deferred transfer.
+    /// A successful host call adds each service that it mutates, even if the account stays the same (e.g. a transfer of 0).
+    /// Creating a service does not add its id, and reading a service into the partial state does not either.
+    pub modified_service_ids: BTreeSet<ServiceId>,
     /// `i`: Next new service account index, carefully chosen to avoid collision.
     /// In the parallelized accumulation context, each single-service accumulation has different
     /// initial values for this since accumulate host service id is used as input of the `check` function.
@@ -199,6 +206,7 @@ impl<S: HostStateProvider> Clone for AccumulateHostContext<S> {
         Self {
             accumulate_host: self.accumulate_host,
             partial_state: self.partial_state.clone(),
+            modified_service_ids: self.modified_service_ids.clone(),
             next_new_service_id: self.next_new_service_id,
             deferred_transfers: self.deferred_transfers.clone(),
             yielded_accumulate_hash: self.yielded_accumulate_hash.clone(),
@@ -213,6 +221,7 @@ impl<S: HostStateProvider> AccumulateHostContext<S> {
     pub async fn new(
         state_provider: Arc<S>,
         partial_state: AccumulatePartialState<S>,
+        modified_service_ids: BTreeSet<ServiceId>,
         accumulate_host: ServiceId,
         curr_entropy: EntropyHash,
         timeslot_index: TimeslotIndex,
@@ -222,6 +231,7 @@ impl<S: HostStateProvider> AccumulateHostContext<S> {
             next_new_service_id: Self::initialize_new_service_id(
                 state_provider,
                 &partial_state,
+                &modified_service_ids,
                 accumulate_host,
                 curr_entropy.clone(),
                 timeslot_index,
@@ -229,6 +239,7 @@ impl<S: HostStateProvider> AccumulateHostContext<S> {
             .await?,
             accumulate_host,
             partial_state,
+            modified_service_ids,
             deferred_transfers: Vec::new(),
             yielded_accumulate_hash: None,
             provided_preimages: HashSet::new(),
@@ -240,6 +251,7 @@ impl<S: HostStateProvider> AccumulateHostContext<S> {
     async fn initialize_new_service_id(
         state_provider: Arc<S>,
         partial_state: &AccumulatePartialState<S>,
+        modified_service_ids: &BTreeSet<ServiceId>,
         accumulate_host: ServiceId,
         entropy: EntropyHash,
         timeslot_index: TimeslotIndex,
@@ -257,7 +269,11 @@ impl<S: HostStateProvider> AccumulateHostContext<S> {
             .checked_add(s)
             .ok_or(HostCallError::ServiceIdOverflow)?;
         let new_service_id = partial_state
-            .check(state_provider, initial_check_id as ServiceId)
+            .check(
+                state_provider,
+                modified_service_ids,
+                initial_check_id as ServiceId,
+            )
             .await?;
         Ok(new_service_id)
     }
@@ -287,7 +303,11 @@ impl<S: HostStateProvider> AccumulateHostContext<S> {
         };
         self.next_new_service_id = self
             .partial_state
-            .check(state_provider, bump(self.next_new_service_id))
+            .check(
+                state_provider,
+                &self.modified_service_ids,
+                bump(self.next_new_service_id),
+            )
             .await?;
         Ok(())
     }
@@ -359,28 +379,6 @@ impl<S: HostStateProvider> AccumulateHostContext<S> {
         self.partial_state.new_staging_set = Some(staging_set);
     }
 
-    pub async fn subtract_accumulator_balance(
-        &mut self,
-        state_provider: Arc<S>,
-        amount: Balance,
-    ) -> Result<(), HostCallError> {
-        self.partial_state
-            .subtract_account_balance(state_provider, self.accumulate_host, amount)
-            .await?;
-        Ok(())
-    }
-
-    pub async fn add_accumulator_balance(
-        &mut self,
-        state_provider: Arc<S>,
-        amount: Balance,
-    ) -> Result<(), HostCallError> {
-        self.partial_state
-            .add_account_balance(state_provider, self.accumulate_host, amount)
-            .await?;
-        Ok(())
-    }
-
     /// Adds a new _regular_ service account with the `next_new_service_id`
     /// kept in the accumulation context.
     pub async fn add_new_regular_account(
@@ -415,7 +413,10 @@ impl<S: HostStateProvider> AccumulateHostContext<S> {
         let new_metadata = AccountMetadata {
             version: SERVICE_ACCOUNT_VERSION,
             code_hash: new_account_fields.code_hash,
+            supervisor_service_id: new_account_fields.supervisor_service_id,
+            supervisor_created_at: new_account_fields.supervisor_created_at,
             balance: new_account_fields.balance,
+            supervisor_balance: new_account_fields.supervisor_balance,
             gas_limit_accumulate: new_account_fields.gas_limit_accumulate,
             gas_limit_on_transfer: new_account_fields.gas_limit_on_transfer,
             octets_footprint: 81 + code_length as u64,
@@ -425,26 +426,14 @@ impl<S: HostStateProvider> AccumulateHostContext<S> {
             last_accumulate_at: new_account_fields.last_accumulate_at,
             parent_service_id: new_account_fields.parent_service_id,
         };
-        // An id ejected in an earlier round of this block is still in the prior state.
+        // An id ejected earlier in this block is still in the prior state.
         // The new account replaces it there and keeps the removals of the ejected account's items.
-        let ejected_account = match self.partial_state.accounts_sandbox.remove(&new_service_id) {
-            Some(account) if account.is_ejected().await => Some(account),
-            _ => None,
-        };
-        let new_account = match ejected_account {
-            Some(ejected_account) => AccountSandbox {
-                metadata: match ejected_account.metadata.clean_snapshot {
-                    Some(ejected_metadata) => {
-                        SandboxEntryVersioned::new_updated(new_metadata, ejected_metadata)
-                    }
-                    None => SandboxEntryVersioned::new_added(new_metadata),
-                },
-                storage: ejected_account.storage,
-                preimages: ejected_account.preimages,
-                lookups: ejected_account.lookups,
-                _phantom: PhantomData,
-            },
-            None => AccountSandbox {
+        let new_account = match self.partial_state.accounts_sandbox.remove(&new_service_id) {
+            Some(mut ejected_account) if ejected_account.is_ejected().await => {
+                ejected_account.metadata.replace_removed(new_metadata);
+                ejected_account
+            }
+            _ => AccountSandbox {
                 metadata: SandboxEntryVersioned::new_added(new_metadata),
                 storage: HashMap::new(),
                 preimages: HashMap::new(),
@@ -476,29 +465,54 @@ impl<S: HostStateProvider> AccumulateHostContext<S> {
         Ok(new_service_id)
     }
 
-    pub async fn update_accumulator_metadata(
+    /// Used by `SUPERVISOR` host call
+    pub async fn assign_new_supervisor(
         &mut self,
         state_provider: Arc<S>,
+        service_id: ServiceId,
+        supervisor_service_id: ServiceId,
+        supervisor_created_at: TimeslotIndex,
+    ) -> Result<(), HostCallError> {
+        let metadata = self
+            .partial_state
+            .accounts_sandbox
+            .get_mut_account_metadata(state_provider.clone(), service_id)
+            .await?
+            .ok_or(HostCallError::AccountNotFound(service_id))?;
+
+        metadata.supervisor_service_id = supervisor_service_id;
+        metadata.supervisor_created_at = supervisor_created_at;
+
+        self.partial_state
+            .accounts_sandbox
+            .mark_account_metadata_updated(state_provider, service_id)
+            .await?;
+        Ok(())
+    }
+
+    /// Used by `UPGRADE` host call
+    pub async fn upgrade_account(
+        &mut self,
+        state_provider: Arc<S>,
+        service_id: ServiceId,
         code_hash: CodeHash,
         gas_limit_accumulate: UnsignedGas,
         gas_limit_on_transfer: UnsignedGas,
     ) -> Result<(), HostCallError> {
-        let accumulator_metadata = self
+        let metadata = self
             .partial_state
             .accounts_sandbox
-            .get_mut_account_metadata(state_provider.clone(), self.accumulate_host)
+            .get_mut_account_metadata(state_provider.clone(), service_id)
             .await?
-            .ok_or(HostCallError::PartialStateError(
-                PartialStateError::AccumulatorAccountNotInitialized(self.accumulate_host),
-            ))?;
+            .ok_or(HostCallError::AccountNotFound(service_id))?;
 
-        accumulator_metadata.code_hash = code_hash;
-        accumulator_metadata.gas_limit_accumulate = gas_limit_accumulate;
-        accumulator_metadata.gas_limit_on_transfer = gas_limit_on_transfer;
+        metadata.code_hash = code_hash;
+        metadata.gas_limit_accumulate = gas_limit_accumulate;
+        metadata.gas_limit_on_transfer = gas_limit_on_transfer;
 
         self.partial_state
             .accounts_sandbox
-            .mark_account_metadata_updated(state_provider, self.accumulate_host)
+            .mark_account_metadata_updated(state_provider, service_id)
             .await?;
         Ok(())
     }

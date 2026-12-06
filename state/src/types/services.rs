@@ -27,10 +27,6 @@ impl StorageUsageDelta {
             octets_delta,
         }
     }
-
-    pub fn is_zero(&self) -> bool {
-        self.items_count_delta == 0 && self.octets_delta == 0
-    }
 }
 
 #[derive(Debug, Default)]
@@ -87,8 +83,15 @@ pub struct AccountMetadata {
     pub version: u8,
     /// `c`: Service code hash
     pub code_hash: CodeHash,
+    /// `u`: Service id of the designated supervisor, possibly the service itself
+    pub supervisor_service_id: ServiceId,
+    /// `d`: The timeslot at the creation of the designated supervisor.
+    /// A service created later under the same id is not the supervisor.
+    pub supervisor_created_at: TimeslotIndex,
     /// `b`: Service account token balance
     pub balance: Balance,
+    /// `x`: Supervisor balance, which only the effective supervisor may transfer
+    pub supervisor_balance: Balance,
     /// `g`: Service-specific gas limit for `accumulate`
     pub gas_limit_accumulate: UnsignedGas,
     /// `m`: Service-specific gas limit for `on_transfer`
@@ -113,7 +116,10 @@ impl Default for AccountMetadata {
         Self {
             version: SERVICE_ACCOUNT_VERSION,
             code_hash: CodeHash::default(),
+            supervisor_service_id: 0,
+            supervisor_created_at: 0,
             balance: 0,
+            supervisor_balance: 0,
             gas_limit_accumulate: 0,
             gas_limit_on_transfer: 0,
             octets_footprint: 0,
@@ -131,7 +137,10 @@ impl Display for AccountMetadata {
         writeln!(f, "{{")?;
         writeln!(f, "  version: {}", self.version)?;
         writeln!(f, "  code_hash: {}", self.code_hash)?;
+        writeln!(f, "  supervisor_service: {}", self.supervisor_service_id)?;
+        writeln!(f, "  supervisor_created_at: {}", self.supervisor_created_at)?;
         writeln!(f, "  balance: {}", self.balance)?;
+        writeln!(f, "  supervisor_balance: {}", self.supervisor_balance)?;
         writeln!(f, "  gas_limit_acc: {}", self.gas_limit_accumulate)?;
         writeln!(f, "  gas_limit_xfer: {}", self.gas_limit_on_transfer)?;
         writeln!(f, "  octets_footprint: {}", self.octets_footprint)?;
@@ -147,13 +156,16 @@ impl Display for AccountMetadata {
 
 impl JamEncode for AccountMetadata {
     fn size_hint(&self) -> usize {
-        self.version.size_hint() + self.code_hash.size_hint() + 8 * 5 + 4 * 4
+        self.version.size_hint() + self.code_hash.size_hint() + 4 * 2 + 8 * 6 + 4 * 4
     }
 
     fn encode_to<T: JamOutput>(&self, dest: &mut T) -> Result<(), JamCodecError> {
         self.version.encode_to(dest)?;
         self.code_hash.encode_to(dest)?;
+        self.supervisor_service_id.encode_to_fixed(dest, 4)?;
+        self.supervisor_created_at.encode_to_fixed(dest, 4)?;
         self.balance.encode_to_fixed(dest, 8)?;
+        self.supervisor_balance.encode_to_fixed(dest, 8)?;
         self.gas_limit_accumulate.encode_to_fixed(dest, 8)?;
         self.gas_limit_on_transfer.encode_to_fixed(dest, 8)?;
         self.octets_footprint.encode_to_fixed(dest, 8)?;
@@ -174,7 +186,10 @@ impl JamDecode for AccountMetadata {
         Ok(Self {
             version: u8::decode(input)?,
             code_hash: CodeHash::decode(input)?,
+            supervisor_service_id: ServiceId::decode_fixed(input, 4)?,
+            supervisor_created_at: TimeslotIndex::decode_fixed(input, 4)?,
             balance: Balance::decode_fixed(input, 8)?,
+            supervisor_balance: Balance::decode_fixed(input, 8)?,
             gas_limit_accumulate: UnsignedGas::decode_fixed(input, 8)?,
             gas_limit_on_transfer: UnsignedGas::decode_fixed(input, 8)?,
             octets_footprint: u64::decode_fixed(input, 8)?,
@@ -188,31 +203,23 @@ impl JamDecode for AccountMetadata {
 }
 
 impl AccountMetadata {
-    pub fn balance(&self) -> Balance {
-        self.balance
-    }
-
-    /// Adds balance to the account and returns the updated balance.
-    /// Returns `None` if the balance overflows.
-    #[allow(clippy::manual_inspect)]
-    pub fn add_balance(&mut self, amount: Balance) -> Option<Balance> {
-        self.balance.checked_add(amount).map(|new_balance| {
-            self.balance = new_balance;
-            new_balance
-        })
-    }
-
     /// Get the account threshold balance (t), saturating at `2^64 − 1`
     pub fn threshold_balance(&self) -> Balance {
         Balance::try_from(self.threshold_balance_unbounded()).unwrap_or(Balance::MAX)
     }
 
     /// Computes the threshold balance `a_t` as a natural number, which reaches `2^64` for an octets footprint near `2^64`.
-    fn threshold_balance_unbounded(&self) -> u128 {
+    /// Used to compare with `footprint_backing_balance`, which may cover such a value.
+    pub fn threshold_balance_unbounded(&self) -> u128 {
         (u128::from(MIN_BASIC_BALANCE)
             + u128::from(MIN_BALANCE_PER_ITEM) * u128::from(self.items_footprint)
             + u128::from(MIN_BALANCE_PER_OCTET) * u128::from(self.octets_footprint))
         .saturating_sub(u128::from(self.gratis_storage_offset))
+    }
+
+    /// Computes the balance `b + x` that must cover the threshold balance `a_t`, which may reach `2^64`.
+    pub fn footprint_backing_balance(&self) -> u128 {
+        u128::from(self.balance) + u128::from(self.supervisor_balance)
     }
 
     /// Calculates the state delta of the storage footprints caused by replacing `prev_entry`
@@ -250,15 +257,15 @@ impl AccountMetadata {
         }
     }
 
-    /// Simulates mutating account storages to get the estimated threshold balance required after the mutation.
+    /// Simulates mutating account storages to get the unbounded threshold balance required after the mutation.
     /// Used to evaluate validity of such mutation in host functions that update the account storages.
     ///
-    /// Returns `None` when the mutation takes the items footprint to `2^32` or more, the octets footprint to `2^64` or more, or the threshold balance to `2^64` or more, which no balance covers.
+    /// Returns `None` when the mutation takes the items footprint to `2^32` or more, or the octets footprint to `2^64` or more.
     pub fn simulate_threshold_balance_after_mutation(
         &self,
         storage_usage_delta: Option<StorageUsageDelta>,
         lookups_usage_delta: Option<StorageUsageDelta>,
-    ) -> Option<Balance> {
+    ) -> Option<u128> {
         let footprint_delta = AccountFootprintDelta::from(AccountStorageUsageDelta {
             storage_delta: storage_usage_delta.unwrap_or_default(),
             lookups_delta: lookups_usage_delta.unwrap_or_default(),
@@ -277,7 +284,7 @@ impl AccountMetadata {
             octets_footprint: u64::try_from(octets_footprint).ok()?,
             ..self.clone()
         };
-        Balance::try_from(simulated.threshold_balance_unbounded()).ok()
+        Some(simulated.threshold_balance_unbounded())
     }
 
     pub const fn get_initial_threshold_balance(
@@ -336,7 +343,10 @@ impl AccountMetadata {
     pub fn encode_for_info_hostcall(&self) -> Result<Vec<u8>, JamCodecError> {
         let mut buf = vec![];
         self.code_hash.encode_to(&mut buf)?; // c
+        self.supervisor_service_id.encode_to_fixed(&mut buf, 4)?; // u
+        self.supervisor_created_at.encode_to_fixed(&mut buf, 4)?; // d
         self.balance.encode_to_fixed(&mut buf, 8)?; // b
+        self.supervisor_balance.encode_to_fixed(&mut buf, 8)?; // x
         self.threshold_balance().encode_to_fixed(&mut buf, 8)?; // t
         self.gas_limit_accumulate.encode_to_fixed(&mut buf, 8)?; // g
         self.gas_limit_on_transfer.encode_to_fixed(&mut buf, 8)?; // m
@@ -569,5 +579,97 @@ impl AccountLookupsEntryExt {
 
     pub fn into_entry(self) -> AccountLookupsEntry {
         self.entry
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error;
+
+    /// Builds account metadata whose fields all hold distinct octets.
+    fn account_metadata_with_distinct_octets() -> AccountMetadata {
+        AccountMetadata {
+            version: 0x00,
+            code_hash: CodeHash::new([0x01; 32]),
+            supervisor_service_id: 0x02020202,
+            supervisor_created_at: 0x03030303,
+            balance: 0x0404040404040404,
+            supervisor_balance: 0x0505050505050505,
+            gas_limit_accumulate: 0x0606060606060606,
+            gas_limit_on_transfer: 0x0707070707070707,
+            octets_footprint: 0x0808080808080808,
+            gratis_storage_offset: 0x0909090909090909,
+            items_footprint: 0x0a0a0a0a,
+            created_at: 0x0b0b0b0b,
+            last_accumulate_at: 0x0c0c0c0c,
+            parent_service_id: 0x0d0d0d0d,
+        }
+    }
+
+    /// Concatenates runs of a repeated octet, each given as the octet and its count.
+    fn octet_runs(runs: &[(u8, usize)]) -> Vec<u8> {
+        runs.iter()
+            .flat_map(|&(octet, count)| vec![octet; count])
+            .collect()
+    }
+
+    #[test]
+    fn test_account_metadata_state_encoding() -> Result<(), Box<dyn Error>> {
+        let metadata = account_metadata_with_distinct_octets();
+
+        let encoded = metadata.encode()?;
+
+        assert_eq!(
+            encoded,
+            octet_runs(&[
+                (0x00, 1),
+                (0x01, 32),
+                (0x02, 4),
+                (0x03, 4),
+                (0x04, 8),
+                (0x05, 8),
+                (0x06, 8),
+                (0x07, 8),
+                (0x08, 8),
+                (0x09, 8),
+                (0x0a, 4),
+                (0x0b, 4),
+                (0x0c, 4),
+                (0x0d, 4),
+            ])
+        );
+        assert_eq!(metadata.size_hint(), encoded.len());
+        assert_eq!(AccountMetadata::decode(&mut encoded.as_slice())?, metadata);
+        Ok(())
+    }
+
+    #[test]
+    fn test_account_metadata_info_hostcall_encoding() -> Result<(), Box<dyn Error>> {
+        let metadata = account_metadata_with_distinct_octets();
+
+        let encoded = metadata.encode_for_info_hostcall()?;
+
+        assert_eq!(
+            encoded,
+            octet_runs(&[
+                (0x01, 32),
+                (0x02, 4),
+                (0x03, 4),
+                (0x04, 8),
+                (0x05, 8),
+                // `t` is 0, since the gratis storage offset exceeds the deposits of the footprint
+                (0x00, 8),
+                (0x06, 8),
+                (0x07, 8),
+                (0x08, 8),
+                (0x0a, 4),
+                (0x09, 8),
+                (0x0b, 4),
+                (0x0c, 4),
+                (0x0d, 4),
+            ])
+        );
+        Ok(())
     }
 }

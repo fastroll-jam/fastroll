@@ -108,6 +108,8 @@ pub const YIELD_GAS: UnsignedGas = 98;
 pub const PROVIDE_BASE_GAS: UnsignedGas = 3980;
 /// `M_{♈,l}`: Gas cost of `provide` per 1024 octets.
 pub const PROVIDE_GAS_PER_1024_OCTETS: UnsignedGas = 2264;
+/// `M_V`: Gas cost of `supervisor`.
+pub const SUPERVISOR_GAS: UnsignedGas = 1000;
 
 /// `M_{Y,c}` and `M_{Y,l}` of `fetch` for the data ids 0 to 15, as (base gas, gas per 1024 octets).
 const FETCH_GAS_BY_DATA_ID: [(UnsignedGas, UnsignedGas); 16] = [

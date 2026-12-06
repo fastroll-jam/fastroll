@@ -1,5 +1,5 @@
 use crate::{error::VMCoreError, program::instruction::Instruction, state::memory::Memory};
-use fr_common::{Balance, ServiceId, SignedGas};
+use fr_common::{ServiceId, SignedGas};
 use fr_pvm_types::{
     common::{MemAddress, RegValue},
     constants::REGISTERS_COUNT,
@@ -73,15 +73,6 @@ impl VMState {
             .get(index)
             .ok_or(VMCoreError::InvalidRegIndex(index))?;
         u32::try_from(*reg).map_err(|_| VMCoreError::InvalidRegVal(index, *reg))
-    }
-
-    #[inline(always)]
-    pub fn read_reg_as_balance(&self, index: RegIndex) -> Result<Balance, VMCoreError> {
-        let reg = self
-            .regs
-            .get(index)
-            .ok_or(VMCoreError::InvalidRegIndex(index))?;
-        Balance::try_from(*reg).map_err(|_| VMCoreError::InvalidRegVal(index, *reg))
     }
 
     #[inline(always)]

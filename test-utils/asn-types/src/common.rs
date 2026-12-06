@@ -178,7 +178,10 @@ pub type AsnServiceId = u32;
 pub struct AsnServiceInfo {
     pub version: u8,
     pub code_hash: AsnOpaqueHash,
+    pub supervisor: u32,
+    pub supervisor_creation_slot: u32,
     pub balance: u64,
+    pub supervisor_balance: u64,
     pub min_item_gas: AsnGas,
     pub min_memo_gas: AsnGas,
     pub bytes: u64,
@@ -194,7 +197,10 @@ impl From<AsnServiceInfo> for AccountMetadata {
         Self {
             version: value.version,
             code_hash: value.code_hash,
+            supervisor_service_id: value.supervisor,
+            supervisor_created_at: value.supervisor_creation_slot,
             balance: value.balance,
+            supervisor_balance: value.supervisor_balance,
             gas_limit_accumulate: value.min_item_gas,
             gas_limit_on_transfer: value.min_memo_gas,
             octets_footprint: value.bytes,
@@ -212,7 +218,10 @@ impl From<AccountMetadata> for AsnServiceInfo {
         Self {
             version: value.version,
             code_hash: value.code_hash,
+            supervisor: value.supervisor_service_id,
+            supervisor_creation_slot: value.supervisor_created_at,
             balance: value.balance,
+            supervisor_balance: value.supervisor_balance,
             min_item_gas: value.gas_limit_accumulate,
             min_memo_gas: value.gas_limit_on_transfer,
             bytes: value.octets_footprint,

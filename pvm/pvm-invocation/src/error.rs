@@ -21,8 +21,8 @@ pub enum PVMInvokeError {
     WorkPackageNotAuthorized(WorkExecutionError),
     #[error("Refine results blobs and authorization trace exceed size limit of work reports")]
     WorkReportBlobTooLarge,
-    #[error("Account sandbox for accumulate host (s={0}) is missing")]
-    MissingAccumulateHostSandbox(ServiceId),
+    #[error("Account sandbox of service (s={0}) is missing, though the accumulation modified it")]
+    MissingModifiedAccountSandbox(ServiceId),
     #[error("Number of work digests exceeds maximum")]
     WorkDigestsOverflow,
     #[error("Gas usage or gas limit overflowed")]
@@ -31,7 +31,7 @@ pub enum PVMInvokeError {
     PagedProofJustificationBlobTooLarge,
     #[error("Erasure shards count is not a validator set size: {0}")]
     InvalidErasureShards(u16),
-    #[error("Attempted to add or remove service (s={0}) that was removed or added in the same parallel accumulation round")]
+    #[error("Service (s={0}) was added by more than one service in the same parallel accumulation round")]
     DuplicateServiceIdWithinAccumulateRound(ServiceId),
     #[error("JamCodecError: {0}")]
     JamCodecError(#[from] JamCodecError),

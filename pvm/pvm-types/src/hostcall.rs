@@ -36,6 +36,7 @@ pub enum HostCallType {
     FORGET = 26,
     YIELD = 27,
     PROVIDE = 28,
+    SUPERVISOR = 29,
     // Debugging (JIP-1)
     LOG = 100,
     // Reserved for invalid host call type
@@ -76,6 +77,7 @@ impl From<RegValue> for HostCallType {
             26 => HostCallType::FORGET,
             27 => HostCallType::YIELD,
             28 => HostCallType::PROVIDE,
+            29 => HostCallType::SUPERVISOR,
             100 => HostCallType::LOG,
             _ => HostCallType::INVALID,
         }
@@ -119,6 +121,7 @@ mod tests {
             FORGET,
             YIELD,
             PROVIDE,
+            SUPERVISOR,
         ];
         for (id, host_call_type) in host_call_types_by_id.into_iter().enumerate() {
             assert_eq!(HostCallType::from(id as RegValue), host_call_type, "{id}");

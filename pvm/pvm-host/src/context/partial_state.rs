@@ -14,7 +14,7 @@ use fr_state::{
     },
 };
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     future::Future,
     hash::Hash,
     marker::PhantomData,
@@ -96,7 +96,7 @@ where
     T: AccountPartialState + Clone,
 {
     entry: SandboxEntry<T>,
-    pub clean_snapshot: Option<T>,
+    clean_snapshot: Option<T>,
 }
 
 impl<T> SandboxEntryAccessor<T> for SandboxEntryVersioned<T>
@@ -164,11 +164,18 @@ where
         }
     }
 
+    /// Marks an entry of the global state as removed.
+    /// An `Added` entry is not in the global state, so it must be dropped from the sandbox instead.
     pub fn mark_removed(&mut self) {
         if self.entry.status != SandboxEntryStatus::Removed {
             self.entry.value = None;
             self.entry.status = SandboxEntryStatus::Removed;
         }
+    }
+
+    /// Replaces a removed entry with `entry`, which updates the one that the global state still holds.
+    pub fn replace_removed(&mut self, entry: T) {
+        self.entry = SandboxEntry::new_updated(entry);
     }
 }
 
@@ -387,22 +394,35 @@ impl<S: HostStateProvider> AccountsSandboxMap<S> {
             .and_then(|sandbox| sandbox.metadata.as_mut()))
     }
 
-    async fn get_account_metadata_clean(
+    /// Resolves the effective supervisor `d[s]_e` of a service `s` in the accounts `d` of the partial state.
+    /// It is the designated supervisor if that service exists and has the recorded creation timeslot, else the service itself.
+    /// Returns `None` if the service doesn't exist.
+    ///
+    /// On the partial state of a single-service accumulation, the result follows the changes of that accumulation.
+    /// On the partial state union of `Δ*`, it is the effective supervisor at the start of the round, as long as no result of the round is merged yet.
+    pub async fn effective_supervisor(
         &mut self,
         state_provider: Arc<S>,
         service_id: ServiceId,
-    ) -> Result<Option<AccountMetadata>, PartialStateError> {
-        let sandbox =
-            if let Some(sandbox) = self.get_account_sandbox(state_provider, service_id).await? {
-                sandbox
-            } else {
-                return Ok(None);
-            };
-        if let SandboxEntryStatus::Clean = sandbox.metadata.entry.status {
-            Ok(sandbox.metadata.entry.value.clone())
+    ) -> Result<Option<ServiceId>, PartialStateError> {
+        let Some(metadata) = self
+            .get_account_metadata(state_provider.clone(), service_id)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let supervisor_service_id = metadata.supervisor_service_id;
+        let supervisor_created_at = metadata.supervisor_created_at;
+
+        let is_supervisor_effective = self
+            .get_account_metadata(state_provider, supervisor_service_id)
+            .await?
+            .is_some_and(|supervisor| supervisor.created_at == supervisor_created_at);
+        Ok(Some(if is_supervisor_effective {
+            supervisor_service_id
         } else {
-            Ok(sandbox.metadata.clean_snapshot.clone())
-        }
+            service_id
+        }))
     }
 
     pub async fn mark_account_metadata_updated(
@@ -415,20 +435,6 @@ impl<S: HostStateProvider> AccountsSandboxMap<S> {
             .await?
         {
             sandbox.metadata.mark_updated();
-        }
-        Ok(())
-    }
-
-    pub async fn mark_account_metadata_removed(
-        &mut self,
-        state_provider: Arc<S>,
-        service_id: ServiceId,
-    ) -> Result<(), PartialStateError> {
-        if let Some(sandbox) = self
-            .get_mut_account_sandbox(state_provider, service_id)
-            .await?
-        {
-            sandbox.metadata.mark_removed();
         }
         Ok(())
     }
@@ -1015,57 +1021,14 @@ impl<S: HostStateProvider> AccountsSandboxMap<S> {
         Ok(true)
     }
 
+    /// Removes an account without items (`i = 0`) from the partial state.
+    /// Such an account has no storage entry and no preimage request, and so no preimage either, since every preimage has a request.
+    /// Its items need no removal. They could not be enumerated here anyway.
     pub async fn eject_account(
         &mut self,
         state_provider: Arc<S>,
         service_id: ServiceId,
-        one_last_lookups_key: LookupsKey,
     ) -> Result<(), PartialStateError> {
-        // Lookup the account metadata entry from both the sandbox and the global state.
-        //
-        // In order for the entry to be safely removed, state entry with the given state key
-        // must exist either in the sandbox or the global state.
-        if self
-            .get_account_metadata(state_provider.clone(), service_id)
-            .await?
-            .is_none()
-        {
-            // Attempted to remove an entry not found in either the sandbox or the global state
-            unreachable!("Account being ejected not found from the global state; this case should be handled by the host function");
-        }
-
-        // Lookup the state entry from the global state (or clean snapshot) to determine the final entry status.
-        //
-        // If the entry exists in the global state (or clean snapshot), the new entry should be
-        // marked as `Remove`d, since the operation is effectively attempting to mark the entry as
-        // removed in the sandbox.
-        // Otherwise, the entry should be removed from the sandbox since the operation is removing
-        // entry that is added during the accumulation, only existing in the sandbox.
-        let Some(clean) = self
-            .get_account_metadata_clean(state_provider.clone(), service_id)
-            .await?
-        else {
-            // Removing account metadata entry that only exists in the sandbox.
-            self.remove(&service_id);
-            return Ok(());
-        };
-
-        // Remove the last lookups and preimage entries for the account.
-        // Since the `EJECT` host function requires that all storage entries associated with the
-        // ejecting account must be removed except for the last lookup entry, removing
-        // these two entries is sufficient.
-        // There's no need to iterate through all storage items (actually impossible to do so).
-        self.remove_account_preimages_entry(
-            state_provider.clone(),
-            service_id,
-            one_last_lookups_key.0.clone(),
-        )
-        .await?;
-        self.remove_account_lookups_entry(state_provider.clone(), service_id, one_last_lookups_key)
-            .await?;
-
-        // Entry with the key already exists in the global state
-        let entry = SandboxEntryVersioned::new_removed(clean);
         let sandbox = self
             .get_mut_account_sandbox(state_provider, service_id)
             .await?
@@ -1073,7 +1036,13 @@ impl<S: HostStateProvider> AccountsSandboxMap<S> {
                 service_id,
             ))?;
 
-        sandbox.metadata = entry;
+        // The status decides, since only an `Added` account is missing from the global state.
+        // Any other account is marked as removed, whether or not it was modified earlier in the block.
+        if matches!(sandbox.metadata.status(), SandboxEntryStatus::Added) {
+            self.remove(&service_id);
+        } else {
+            sandbox.metadata.mark_removed();
+        }
         Ok(())
     }
 }
@@ -1240,6 +1209,24 @@ impl OwnedPrivilegePartialState {
     }
 }
 
+/// Token balance of a service account to credit or debit during the accumulation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AccountBalance {
+    /// `b`: The regular balance
+    Regular,
+    /// `x`: The supervisor balance
+    Supervisor,
+}
+
+impl AccountBalance {
+    pub fn of(self, metadata: &AccountMetadata) -> Balance {
+        match self {
+            Self::Regular => metadata.balance,
+            Self::Supervisor => metadata.supervisor_balance,
+        }
+    }
+}
+
 /// Represents a mutable copy of a subset of the global state used during the accumulation process.
 ///
 /// This provides a sandboxed environment for performing state mutations safely, yielding the final
@@ -1349,22 +1336,24 @@ impl<S: HostStateProvider> AccumulatePartialState<S> {
         })
     }
 
-    /// Checks the next available new service ID from the prior (clean) partial state
-    /// copied at the beginning of the current parallel accumulation batch.
+    /// Finds the first service id from `service_id` on that no account held at the start of the accumulate invocation (GP `check`).
     ///
-    /// This check is local to a single-service accumulation.
+    /// An id that the invocation ejected is in the modified services `w`, so it stays taken.
+    /// An id that the invocation created is taken as well.
     pub(crate) async fn check(
         &self,
         state_provider: Arc<S>,
+        modified_service_ids: &BTreeSet<ServiceId>,
         service_id: ServiceId,
     ) -> Result<ServiceId, PartialStateError> {
         let mut check_id = service_id;
         loop {
-            if !self
-                .accounts_sandbox
-                .account_exists_effective(state_provider.clone(), check_id)
-                .await?
-            {
+            let is_taken = modified_service_ids.contains(&check_id)
+                || self
+                    .accounts_sandbox
+                    .account_exists_effective(state_provider.clone(), check_id)
+                    .await?;
+            if !is_taken {
                 return Ok(check_id);
             }
             let s = MIN_PUBLIC_SERVICE_ID as u64;
@@ -1372,13 +1361,15 @@ impl<S: HostStateProvider> AccumulatePartialState<S> {
         }
     }
 
+    /// Subtracts `amount` from the `account_balance` of `service_id`, failing on an underflow.
     pub async fn subtract_account_balance(
         &mut self,
         state_provider: Arc<S>,
         service_id: ServiceId,
+        account_balance: AccountBalance,
         amount: Balance,
     ) -> Result<(), PartialStateError> {
-        self.update_account_balance(state_provider, service_id, |balance| {
+        self.update_account_balance(state_provider, service_id, account_balance, |balance| {
             balance
                 .checked_sub(amount)
                 .ok_or(PartialStateError::AccountBalanceUnderflow(service_id))
@@ -1386,40 +1377,28 @@ impl<S: HostStateProvider> AccumulatePartialState<S> {
         .await
     }
 
-    pub async fn add_account_balance(
-        &mut self,
-        state_provider: Arc<S>,
-        service_id: ServiceId,
-        amount: Balance,
-    ) -> Result<(), PartialStateError> {
-        self.update_account_balance(state_provider, service_id, |balance| {
-            balance
-                .checked_add(amount)
-                .ok_or(PartialStateError::AccountBalanceOverflow(service_id))
-        })
-        .await
-    }
-
-    /// Adds `amount` to the balance of `service_id`, capping it at `2^64-1` instead of failing.
+    /// Adds `amount` to the `account_balance` of `service_id`, capping it at `2^64-1` instead of failing.
     ///
-    /// Note: GP gives no balance when the deferred transfers received in one accumulation take it above `2^64-1`.
+    /// Note: GP gives no balance when a credit takes it above `2^64-1`, e.g. the deferred transfers received in one accumulation, or the payout of an ejected service.
     pub async fn saturating_add_account_balance(
         &mut self,
         state_provider: Arc<S>,
         service_id: ServiceId,
+        account_balance: AccountBalance,
         amount: Balance,
     ) -> Result<(), PartialStateError> {
-        self.update_account_balance(state_provider, service_id, |balance| {
+        self.update_account_balance(state_provider, service_id, account_balance, |balance| {
             Ok(balance.saturating_add(amount))
         })
         .await
     }
 
-    /// Replaces the balance of `service_id` with the result of `next_balance` and marks its metadata updated.
+    /// Replaces the `account_balance` of `service_id` with the result of `next_balance` and marks its metadata updated.
     async fn update_account_balance(
         &mut self,
         state_provider: Arc<S>,
         service_id: ServiceId,
+        account_balance: AccountBalance,
         next_balance: impl FnOnce(Balance) -> Result<Balance, PartialStateError>,
     ) -> Result<(), PartialStateError> {
         let account_metadata = self
@@ -1430,7 +1409,11 @@ impl<S: HostStateProvider> AccumulatePartialState<S> {
                 service_id,
             ))?;
 
-        account_metadata.balance = next_balance(account_metadata.balance)?;
+        let balance = match account_balance {
+            AccountBalance::Regular => &mut account_metadata.balance,
+            AccountBalance::Supervisor => &mut account_metadata.supervisor_balance,
+        };
+        *balance = next_balance(*balance)?;
         self.accounts_sandbox
             .mark_account_metadata_updated(state_provider, service_id)
             .await?;
@@ -1588,52 +1571,136 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_saturating_add_account_balance() -> Result<(), Box<dyn Error>> {
-        let service_id = 1;
+    async fn test_effective_supervisor() -> Result<(), Box<dyn Error>> {
+        let supervisor = 1;
+        let supervisor_created_at = 7;
+        let junior = 2;
+        let junior_of_earlier_service = 3;
+        let junior_of_missing_service = 4;
+        let missing_service = 5;
+        let account_of =
+            |created_at, supervisor_service_id, supervisor_created_at| AccountMetadata {
+                created_at,
+                supervisor_service_id,
+                supervisor_created_at,
+                ..Default::default()
+            };
         let state_provider = Arc::new(
             MockStateManager::builder()
-                .with_empty_account(service_id)
-                .with_balance(service_id, Balance::MAX - 10),
+                .with_account(
+                    supervisor,
+                    account_of(supervisor_created_at, supervisor, supervisor_created_at),
+                )
+                .with_account(junior, account_of(9, supervisor, supervisor_created_at))
+                // Designated when an earlier service held the id of the supervisor
+                .with_account(
+                    junior_of_earlier_service,
+                    account_of(9, supervisor, supervisor_created_at - 1),
+                )
+                .with_account(
+                    junior_of_missing_service,
+                    account_of(9, missing_service, supervisor_created_at),
+                ),
         );
-        let mut partial_state = AccumulatePartialState::default();
+        let mut accounts_sandbox = AccountsSandboxMap::default();
 
-        partial_state
-            .saturating_add_account_balance(state_provider.clone(), service_id, 20)
+        for (service_id, expected_supervisor) in [
+            (supervisor, Some(supervisor)),
+            (junior, Some(supervisor)),
+            (junior_of_earlier_service, Some(junior_of_earlier_service)),
+            (junior_of_missing_service, Some(junior_of_missing_service)),
+            (missing_service, None),
+        ] {
+            assert_eq!(
+                accounts_sandbox
+                    .effective_supervisor(state_provider.clone(), service_id)
+                    .await?,
+                expected_supervisor,
+                "effective supervisor of s={service_id}"
+            );
+        }
+
+        // The partial state no longer holds the supervisor
+        accounts_sandbox
+            .eject_account(state_provider.clone(), supervisor)
             .await?;
-
-        let balance = partial_state
-            .accounts_sandbox
-            .get_account_metadata(state_provider, service_id)
-            .await?
-            .map(|metadata| metadata.balance);
-        assert_eq!(balance, Some(Balance::MAX));
+        assert_eq!(
+            accounts_sandbox
+                .effective_supervisor(state_provider, junior)
+                .await?,
+            Some(junior)
+        );
         Ok(())
     }
 
     #[tokio::test]
-    async fn test_add_account_balance_overflow() -> Result<(), Box<dyn Error>> {
+    async fn test_eject_account_added_in_same_block() -> Result<(), Box<dyn Error>> {
         let service_id = 1;
-        let state_provider = Arc::new(
-            MockStateManager::builder()
-                .with_empty_account(service_id)
-                .with_balance(service_id, Balance::MAX - 10),
+        let state_provider = Arc::new(MockStateManager::builder());
+        let mut accounts_sandbox = AccountsSandboxMap::default();
+        accounts_sandbox.insert(
+            service_id,
+            AccountSandbox {
+                metadata: SandboxEntryVersioned::new_added(AccountMetadata::default()),
+                storage: HashMap::new(),
+                preimages: HashMap::new(),
+                lookups: HashMap::new(),
+                _phantom: PhantomData,
+            },
         );
+
+        accounts_sandbox
+            .eject_account(state_provider, service_id)
+            .await?;
+
+        // No removal is left for the state commit, since the global state never held the account
+        assert!(!accounts_sandbox.contains_key(&service_id));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_saturating_add_account_balance() -> Result<(), Box<dyn Error>> {
+        let service_id = 1;
+        let state_provider = Arc::new(MockStateManager::builder().with_account(
+            service_id,
+            AccountMetadata {
+                balance: Balance::MAX - 10,
+                supervisor_balance: Balance::MAX - 20,
+                ..Default::default()
+            },
+        ));
         let mut partial_state = AccumulatePartialState::default();
 
-        let result = partial_state
-            .add_account_balance(state_provider.clone(), service_id, 20)
-            .await;
+        // Each credit leaves the other balance unchanged
+        for (account_balance, amount, expected_balances) in [
+            (
+                AccountBalance::Regular,
+                20,
+                (Balance::MAX, Balance::MAX - 20),
+            ),
+            (
+                AccountBalance::Supervisor,
+                15,
+                (Balance::MAX, Balance::MAX - 5),
+            ),
+            (AccountBalance::Supervisor, 15, (Balance::MAX, Balance::MAX)),
+        ] {
+            partial_state
+                .saturating_add_account_balance(
+                    state_provider.clone(),
+                    service_id,
+                    account_balance,
+                    amount,
+                )
+                .await?;
 
-        assert!(matches!(
-            result,
-            Err(PartialStateError::AccountBalanceOverflow(id)) if id == service_id
-        ));
-        let balance = partial_state
-            .accounts_sandbox
-            .get_account_metadata(state_provider, service_id)
-            .await?
-            .map(|metadata| metadata.balance);
-        assert_eq!(balance, Some(Balance::MAX - 10));
+            let balances = partial_state
+                .accounts_sandbox
+                .get_account_metadata(state_provider.clone(), service_id)
+                .await?
+                .map(|metadata| (metadata.balance, metadata.supervisor_balance));
+            assert_eq!(balances, Some(expected_balances));
+        }
         Ok(())
     }
 }

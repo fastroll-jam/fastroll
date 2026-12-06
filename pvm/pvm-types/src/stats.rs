@@ -7,7 +7,7 @@ use std::{collections::HashMap, ops::Deref};
 pub struct AccumulateStatsEntry {
     /// `N(s)`: The number of accumulated work-digests of the service.
     pub digests_count: u32,
-    /// `T(s)`: The number of processed deferred transfers whose destination is the service.
+    /// `X(s)`: The number of processed deferred transfers whose destination is the service.
     pub transfers_count: u32,
     /// `G(s)`: The total amount of gas used by accumulation of the service.
     pub gas_used: UnsignedGas,
@@ -28,7 +28,7 @@ impl Deref for AccumulateStats {
 }
 
 impl AccumulateStats {
-    /// Aggregates `S(s) = (N(s), T(s), G(s))` per service from the outputs of `Δ+`.
+    /// Aggregates `S(s) = (N(s), X(s), G(s))` per service from the outputs of `Δ+`.
     /// Services with `S(s) = (0, 0, 0)` are omitted.
     pub fn from_outer_accumulation(
         accumulated_reports: &[WorkReport],       // R*[..n]
@@ -80,6 +80,7 @@ mod accumulate_stats_tests {
         DeferredTransfer {
             from: 0,
             to,
+            credits_supervisor_balance: false,
             amount: 10,
             memo: Default::default(),
             gas_limit: 100,

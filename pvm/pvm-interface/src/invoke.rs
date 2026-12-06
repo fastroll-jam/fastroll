@@ -145,6 +145,7 @@ impl InvocationType {
                         | HostCallType::FORGET
                         | HostCallType::YIELD
                         | HostCallType::PROVIDE
+                        | HostCallType::SUPERVISOR
                         | HostCallType::LOG
                 )
             }
@@ -403,13 +404,8 @@ impl PVMInterface {
                 .await?
             }
             HostCallType::WRITE => {
-                GeneralHostFunction::<StateManager>::host_write(
-                    service_id,
-                    &pvm.state,
-                    state_manager,
-                    context,
-                )
-                .await?
+                GeneralHostFunction::<StateManager>::host_write(&pvm.state, state_manager, context)
+                    .await?
             }
             HostCallType::INFO => {
                 GeneralHostFunction::<StateManager>::host_info(
@@ -547,6 +543,14 @@ impl PVMInterface {
                 )
                 .await?
             }
+            HostCallType::SUPERVISOR => {
+                AccumulateHostFunction::<StateManager>::host_supervisor(
+                    &pvm.state,
+                    state_manager,
+                    context,
+                )
+                .await?
+            }
             HostCallType::LOG => host_log(&pvm.state)?,
             HostCallType::INVALID => host_unknown(&pvm.state)?,
         };
@@ -559,15 +563,20 @@ impl PVMInterface {
 mod tests {
     use super::*;
     use fr_codec::prelude::*;
-    use fr_common::workloads::WorkPackage;
+    use fr_common::{workloads::WorkPackage, EntropyHash};
     use fr_pvm_core::program::instruction::opcode::Opcode;
     use fr_pvm_host::{
-        context::{IsAuthorizedHostContext, RefineHostContext},
+        context::{
+            partial_state::AccumulatePartialState, AccumulateHostContext,
+            AccumulateHostContextPair, IsAuthorizedHostContext, RefineHostContext,
+        },
         host_functions::host_function_gas_costs::{compile_gas, UNKNOWN_HOST_CALL_GAS},
     };
-    use fr_pvm_types::invoke_args::{IsAuthorizedInvokeArgs, RefineInvokeArgs};
-    use fr_state::test_utils::init_db_and_manager;
-    use std::error::Error;
+    use fr_pvm_types::invoke_args::{
+        AccumulateInvokeArgs, IsAuthorizedInvokeArgs, RefineInvokeArgs,
+    };
+    use fr_state::{test_utils::init_db_and_manager, types::AccountMetadata};
+    use std::{collections::BTreeSet, error::Error};
 
     /// Encodes a code blob of one `trap` and an empty jump table.
     fn single_trap_code_blob() -> Vec<u8> {
@@ -604,6 +613,19 @@ mod tests {
         code_blob.extend(code);
         // Instructions start at 0, 2, 6 and 8
         code_blob.extend([0b0100_0101, 0b1]);
+        code_blob
+    }
+
+    /// Encodes a code blob of `load_imm r7, 2^64 - 1`, `load_imm r8, 2^64 - 1`, `ecalli 29` and `trap`.
+    fn supervisor_of_itself_code_blob() -> Vec<u8> {
+        let mut code = vec![Opcode::LOAD_IMM as u8, 7, 0xff];
+        code.extend([Opcode::LOAD_IMM as u8, 8, 0xff]);
+        code.extend([Opcode::ECALLI as u8, 29]);
+        code.push(Opcode::TRAP as u8);
+        let mut code_blob = vec![0, 0, code.len() as u8];
+        code_blob.extend(code);
+        // Instructions start at 0, 3, 6 and 8
+        code_blob.extend([0b0100_1001, 0b1]);
         code_blob
     }
 
@@ -760,6 +782,66 @@ mod tests {
             gas_used_by_invocation[0] - gas_used_by_invocation[1],
             compile_gas(0, 1024) - UNKNOWN_HOST_CALL_GAS
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_invoke_with_args_runs_supervisor_only_in_accumulate() -> Result<(), Box<dyn Error>>
+    {
+        let temp_dir = tempfile::tempdir()?;
+        let (_header_db, state_manager) = init_db_and_manager(temp_dir.path().join("db"));
+        let state_manager = Arc::new(state_manager);
+        // A service that is its own supervisor
+        let service_id = 0;
+        state_manager
+            .add_account_metadata(service_id, AccountMetadata::default())
+            .await?;
+        let program = standard_program(&supervisor_of_itself_code_blob())?;
+        let accumulate_context = AccumulateHostContext::new(
+            state_manager.clone(),
+            AccumulatePartialState::default(),
+            BTreeSet::new(),
+            service_id,
+            EntropyHash::default(),
+            0,
+            AccumulateInvokeArgs::default(),
+        )
+        .await?;
+        let mut accumulate_context = InvocationContext::X_A(AccumulateHostContextPair {
+            x: Box::new(accumulate_context.clone()),
+            y: Box::new(accumulate_context),
+        });
+        let mut refine_context = InvocationContext::X_R(RefineHostContext::new_with_invoke_args(
+            RefineInvokeArgs::default(),
+        ));
+
+        for (invocation_type, context) in [
+            (InvocationType::Accumulate, &mut accumulate_context),
+            (InvocationType::Refine, &mut refine_context),
+        ] {
+            // Fails with an invalid context if it runs `supervisor` without an accumulate context
+            let result = PVMInterface::invoke_with_args(
+                state_manager.clone(),
+                service_id,
+                &program,
+                &invocation_type,
+                0,
+                10_000,
+                &[],
+                context,
+                None,
+            )
+            .await?;
+            assert!(matches!(
+                result.output,
+                PVMInvocationOutput::Panic(ExitReason::Panic)
+            ));
+        }
+
+        let modified_service_ids = accumulate_context
+            .get_accumulate_x()
+            .map(|x| x.modified_service_ids.clone());
+        assert_eq!(modified_service_ids, Some(BTreeSet::from([service_id])));
         Ok(())
     }
 }
