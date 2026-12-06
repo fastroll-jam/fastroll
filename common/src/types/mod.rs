@@ -163,11 +163,7 @@ impl JamDecode for ByteSequence {
         Self: Sized,
     {
         let len = usize::decode(input)?;
-        let mut vec = vec![0u8; len];
-        input
-            .read(&mut vec)
-            .map_err(|_| JamCodecError::InputError("Failed to Decode ByteSequence".into()))?;
-        Ok(Self(vec))
+        Vec::<u8>::decode_fixed(input, len).map(Self)
     }
 }
 
@@ -198,9 +194,7 @@ impl JamDecodeFixed for ByteSequence {
     where
         Self: Sized,
     {
-        let mut buffer = vec![0u8; size];
-        input.read(&mut buffer)?;
-        Ok(Self(buffer))
+        Vec::<u8>::decode_fixed(input, size).map(Self)
     }
 }
 
@@ -344,5 +338,25 @@ impl TryFrom<&[u8]> for Hash32 {
         arr.copy_from_slice(value);
 
         Ok(arr)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error;
+
+    #[test]
+    fn test_byte_sequence_decode_length_beyond_input_returns_error() -> Result<(), Box<dyn Error>> {
+        let length_2_pow_50 = (1usize << 50).encode()?;
+        assert!(matches!(
+            ByteSequence::decode(&mut length_2_pow_50.as_slice()),
+            Err(JamCodecError::InputError(_))
+        ));
+        assert!(matches!(
+            ByteSequence::decode_fixed(&mut [0u8; 3].as_slice(), 1 << 50),
+            Err(JamCodecError::InputError(_))
+        ));
+        Ok(())
     }
 }

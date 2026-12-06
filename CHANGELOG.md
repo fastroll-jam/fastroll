@@ -14,6 +14,10 @@ Notable changes to FastRoll, per release. The format is based on [Keep a Changel
 
 ## [Unreleased]
 
+### Fixed
+
+- Check a decoded length against the remaining input before allocating by it, so that malformed input is rejected
+
 ## [0.3.0] - 2026-12-06
 
 Graypaper: 0.8.1

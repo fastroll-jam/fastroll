@@ -53,6 +53,18 @@ pub trait JamInput {
 
     /// Returns the remaining length of bytes in the input.
     fn remaining_len(&self) -> usize;
+
+    /// Returns an error unless `len` bytes remain in the input.
+    /// A decoder calls it before it allocates by a length read from the input, so that a forged length allocates nothing.
+    fn ensure_remaining_len(&self, len: usize) -> Result<(), JamCodecError> {
+        if len > self.remaining_len() {
+            return Err(JamCodecError::InputError(format!(
+                "Length ({len}) exceeds the remaining input ({})",
+                self.remaining_len()
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl JamInput for &[u8] {
@@ -333,10 +345,16 @@ impl<T: JamEncode> JamEncode for Vec<T> {
     }
 }
 
+/// Returns the capacity to reserve for a sequence of `len` elements of `T` read from `input`.
+/// `len` comes from the input, so the reservation takes at most as many bytes as remain in the input. The vector grows past it only as its elements decode.
+fn reservable_capacity<T, I: JamInput>(len: usize, input: &I) -> usize {
+    len.min(input.remaining_len() / size_of::<T>().max(1))
+}
+
 impl<T: JamDecode> JamDecode for Vec<T> {
     fn decode<I: JamInput>(input: &mut I) -> Result<Self, JamCodecError> {
         let len = usize::decode(input)?; // length discriminator
-        let mut vec = Self::with_capacity(len);
+        let mut vec = Self::with_capacity(reservable_capacity::<T, I>(len, input));
         for _ in 0..len {
             vec.push(T::decode(input)?);
         }
@@ -366,7 +384,7 @@ impl<T: JamDecode, const MAX_SIZE: usize> JamDecode for LimitedVec<T, MAX_SIZE> 
                 "LimitedVec size limit exceeded".to_string(),
             ));
         }
-        let mut vec = Vec::with_capacity(len);
+        let mut vec = Vec::with_capacity(reservable_capacity::<T, I>(len, input));
         for _ in 0..len {
             vec.push(T::decode(input)?);
         }
@@ -691,8 +709,9 @@ impl JamDecodeFixed for BitVec<u8, Lsb0> {
     where
         Self: Sized,
     {
-        let mut bv = Self::with_capacity(size_in_bits);
         let expected_bytes = size_in_bits.div_ceil(8);
+        input.ensure_remaining_len(expected_bytes)?;
+        let mut bv = Self::with_capacity(size_in_bits);
         let mut bytes_read = 0;
 
         while bytes_read < expected_bytes {
@@ -737,6 +756,7 @@ impl JamDecodeFixed for Vec<u8> {
     where
         Self: Sized,
     {
+        input.ensure_remaining_len(size)?;
         let mut buffer = vec![0u8; size];
         input.read(&mut buffer)?;
         Ok(buffer)
@@ -1011,6 +1031,31 @@ mod tests {
             Vec::<u8>::decode(&mut insufficient_data.as_slice()),
             Err(JamCodecError::InputError(_))
         ));
+    }
+
+    /// Each case gives a length far beyond the input, which a decoder must reject before allocating by it.
+    #[test]
+    fn test_decode_length_beyond_input_returns_error() -> Result<(), Box<dyn std::error::Error>> {
+        let length_2_pow_50 = (1usize << 50).encode()?;
+        assert!(matches!(
+            Vec::<u8>::decode(&mut length_2_pow_50.as_slice()),
+            Err(JamCodecError::InputError(_))
+        ));
+        assert!(matches!(
+            BitVec::decode(&mut length_2_pow_50.as_slice()),
+            Err(JamCodecError::InputError(_))
+        ));
+        assert!(matches!(
+            Vec::<u8>::decode_fixed(&mut [0u8; 3].as_slice(), 1 << 50),
+            Err(JamCodecError::InputError(_))
+        ));
+        // `2^62` elements of 8 bytes overflow a capacity in bytes
+        let length_2_pow_62 = (1usize << 62).encode()?;
+        assert!(matches!(
+            Vec::<u64>::decode(&mut length_2_pow_62.as_slice()),
+            Err(JamCodecError::InputError(_))
+        ));
+        Ok(())
     }
 
     #[test]
