@@ -14,6 +14,10 @@ Notable changes to FastRoll, per release. The format is based on [Keep a Changel
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-06
+
+Graypaper: 0.8.1
+
 ### Added
 
 - Add the `fuzz` chain spec of jam-fuzzing, with 85 cores and up to 255 validators, selected by the `fuzz` feature and run in the Docker image with `JAM_FUZZ_SPEC=fuzz` ([jam-conformance/jam-fuzzing#215](https://github.com/jam-conformance/jam-fuzzing/issues/215))
@@ -440,7 +444,8 @@ Graypaper: 0.7.0
 
 - First public binary release of the fuzz target
 
-[Unreleased]: https://github.com/fastroll-jam/fastroll/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/fastroll-jam/fastroll/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/fastroll-jam/fastroll/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/fastroll-jam/fastroll/compare/v0.1.38...v0.2.0
 [0.1.38]: https://github.com/fastroll-jam/fastroll/compare/v2026.02.18-4a487fb...38e0ef25
 [0.1.37]: https://github.com/fastroll-jam/fastroll/compare/v2026.02.17-d25878a...v2026.02.18-4a487fb
