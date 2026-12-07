@@ -2372,3 +2372,62 @@ mod jump_tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod memory_access_tests {
+    use crate::{
+        interpreter::Interpreter,
+        program::{instruction::opcode::Opcode, loader::test_program_blobs::load_program_state},
+        state::{
+            memory::{AccessType, Memory},
+            vm_state::VMState,
+        },
+    };
+    use fr_pvm_types::{
+        common::MemAddress,
+        constants::{MEMORY_SIZE, PAGE_SIZE},
+        exit_reason::ExitReason,
+    };
+    use std::error::Error;
+
+    /// Runs `Ψ` on `opcode r0, -2` and then `trap`, with the last page of a `2^32`-octet memory set to `last_page_access`.
+    /// The 1-octet immediate `-2` sign-extends to `2^64 - 2`, so a 4-octet `opcode` accesses `2^32 - 2` to `2^32 + 1`.
+    fn run_access_across_2_32(
+        opcode: Opcode,
+        last_page_access: AccessType,
+    ) -> Result<ExitReason, Box<dyn Error>> {
+        let program_state = load_program_state(
+            &[opcode as u8, 0, 0xFE, Opcode::TRAP as u8],
+            &[true, false, false, true],
+        )?;
+        let mut memory = Memory::new(MEMORY_SIZE, PAGE_SIZE);
+        let last_page_index = MEMORY_SIZE / PAGE_SIZE - 1;
+        memory.set_page_range_access(last_page_index..last_page_index + 1, last_page_access)?;
+        let mut vm_state = VMState {
+            gas_counter: 100,
+            memory,
+            ..Default::default()
+        };
+        Ok(Interpreter::invoke_general(&mut vm_state, &program_state)?.exit_reason)
+    }
+
+    #[test]
+    fn test_load_and_store_across_2_32() -> Result<(), Box<dyn Error>> {
+        let last_page_address = (MEMORY_SIZE - PAGE_SIZE) as MemAddress;
+        for opcode in [Opcode::LOAD_U32, Opcode::STORE_U32] {
+            // The lowest inaccessible index is in the last page
+            assert_eq!(
+                run_access_across_2_32(opcode, AccessType::Inaccessible)?,
+                ExitReason::PageFault(last_page_address),
+                "{opcode:?}"
+            );
+            // The lowest inaccessible index is `2^32`, which wraps to address 0
+            assert_eq!(
+                run_access_across_2_32(opcode, AccessType::ReadWrite)?,
+                ExitReason::Panic,
+                "{opcode:?}"
+            );
+        }
+        Ok(())
+    }
+}

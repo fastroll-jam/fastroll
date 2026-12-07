@@ -18,6 +18,7 @@ Notable changes to FastRoll, per release. The format is based on [Keep a Changel
 
 - Check a decoded length against the remaining input before allocating by it, so that malformed input is rejected
 - Read a fuzzer protocol message as it arrives, instead of allocating its whole length before any of it
+- Exit with a page fault or a panic, as the GP memory-access rule gives, on a PVM load or store across `2^32` or to the empty memory of an inner VM, instead of failing the block
 
 ## [0.3.0] - 2026-12-06
 
