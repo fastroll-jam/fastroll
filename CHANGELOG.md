@@ -14,15 +14,19 @@ Notable changes to FastRoll, per release. The format is based on [Keep a Changel
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-08
+
+Graypaper: 0.8.1
+
+### Changed
+
+- Shrink the `fuzz` chain spec to 17 cores and up to 51 validators, with `E = 30`, `Y = 25`, the `tiny` values of `D` and `L`, which limit the fuzzer `Ancestry` to 24 items, and `G_T = G_A · C + 10^6` ([jam-conformance/jam-fuzzing#237](https://github.com/jam-conformance/jam-fuzzing/pull/237))
+
 ### Fixed
 
 - Check a decoded length against the remaining input before allocating by it, so that malformed input is rejected
 - Read a fuzzer protocol message as it arrives, instead of allocating its whole length before any of it
 - Exit with a page fault or a panic, as the GP memory-access rule gives, on a PVM load or store across `2^32` or to the empty memory of an inner VM, instead of failing the block
-
-### Changed
-
-- Shrink the `fuzz` chain spec to 17 cores and up to 51 validators, with `E = 30`, `Y = 25`, the `tiny` values of `D` and `L`, which limit the fuzzer `Ancestry` to 24 items, and `G_T = G_A · C + 10^6` ([jam-conformance/jam-fuzzing#237](https://github.com/jam-conformance/jam-fuzzing/pull/237))
 
 ## [0.3.0] - 2026-12-06
 
@@ -454,7 +458,8 @@ Graypaper: 0.7.0
 
 - First public binary release of the fuzz target
 
-[Unreleased]: https://github.com/fastroll-jam/fastroll/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/fastroll-jam/fastroll/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/fastroll-jam/fastroll/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/fastroll-jam/fastroll/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/fastroll-jam/fastroll/compare/v0.1.38...v0.2.0
 [0.1.38]: https://github.com/fastroll-jam/fastroll/compare/v2026.02.18-4a487fb...38e0ef25
