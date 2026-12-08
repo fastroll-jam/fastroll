@@ -31,7 +31,7 @@ struct FuzzCampaign {
 /// jam-fuzzing campaigns whose traces run as block-import conformance tests under their chain spec.
 const FUZZ_CAMPAIGNS: &[FuzzCampaign] = &[FuzzCampaign {
     gp_version: "0.8.1",
-    chain_spec: "tiny",
+    chain_spec: "fuzz",
     ignored_reason: None,
 }];
 
