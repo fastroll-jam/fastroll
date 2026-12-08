@@ -1,6 +1,6 @@
 use fr_pvm_types::{
     common::MemAddress,
-    constants::{INIT_ZONE_SIZE, PAGE_SIZE},
+    constants::{INIT_ZONE_SIZE, MEMORY_SIZE, PAGE_SIZE},
 };
 use std::ops::Range;
 use thiserror::Error;
@@ -9,8 +9,6 @@ use thiserror::Error;
 pub enum MemoryError {
     #[error("Forbidden memory access (address below 2^16): {0}")]
     Forbidden(MemAddress),
-    #[error("Memory address out of range: {0}")]
-    OutOfRange(MemAddress),
     #[error("Invalid page index: {0}")]
     InvalidPageIndex(usize),
     #[error("Memory access violation: (address: {0})")]
@@ -124,18 +122,6 @@ impl Memory {
         self.is_page_readable(page_index)
     }
 
-    /// Returns the lowest memory address that is not readable, if found any.
-    /// If all pages in the range are readable, returns `None`.
-    fn check_not_readable_in_range(&self, page_range: Range<usize>) -> Option<MemAddress> {
-        for page_index in page_range {
-            if !self.is_page_readable(page_index) {
-                // The first address of the page
-                return Some(mem_address(page_index, 0));
-            }
-        }
-        None
-    }
-
     /// Check if a range of memory pages is readable.
     pub fn is_page_range_readable(&self, page_range: Range<usize>) -> bool {
         page_range
@@ -180,18 +166,6 @@ impl Memory {
         self.is_page_writable(page_index)
     }
 
-    /// Returns the lowest memory address that is not writable, if found any.
-    /// If all pages in the range are writable, returns `None`.
-    fn check_not_writable_in_range(&self, page_range: Range<usize>) -> Option<MemAddress> {
-        for page_index in page_range {
-            if !self.is_page_writable(page_index) {
-                // The first address of the page
-                return Some(mem_address(page_index, 0));
-            }
-        }
-        None
-    }
-
     /// Check if a range of memory pages is writable.
     pub fn is_page_range_writable(&self, page_range: Range<usize>) -> bool {
         page_range
@@ -227,51 +201,48 @@ impl Memory {
         self.is_page_range_writable(start_page..end_page + 1)
     }
 
-    /// Read a byte from a memory cell at the given address.
-    pub fn read_byte(&self, address: MemAddress) -> Result<u8, MemoryError> {
-        if address < INIT_ZONE_SIZE as MemAddress {
-            return Err(MemoryError::Forbidden(address));
-        }
-
-        if address as usize >= self.data.len() {
-            return Err(MemoryError::OutOfRange(address));
-        }
-
-        let (page_index, _) = self.get_page_and_offset(address);
-        if self.is_page_readable(page_index) {
-            Ok(self.data[address as usize])
-        } else {
-            Err(MemoryError::AccessViolation(address))
-        }
-    }
-
-    /// Returns bytes read range if valid.
-    fn validate_read(
+    /// Returns the cells that an access to `length` octets from `address` touches, or the error for its lowest inaccessible index.
+    /// It follows the memory-access rule `ε^μ` of GP "Single-Step State Transition". An index below `2^16` gives `Forbidden`. An index in a page that `is_page_accessible` rejects, or past a memory smaller than `2^32`, gives `AccessViolation`.
+    /// An index of `2^32` or more wraps to address 0, so an access across `2^32` whose pages below it are all accessible gives `Forbidden`.
+    fn accessible_range(
         &self,
         address: MemAddress,
         length: usize,
+        is_page_accessible: impl Fn(&Self, usize) -> bool,
     ) -> Result<Range<usize>, MemoryError> {
         if address < INIT_ZONE_SIZE as MemAddress {
             return Err(MemoryError::Forbidden(address));
         }
-
         let start = address as usize;
-        let end = start
-            .checked_add(length)
-            .ok_or(MemoryError::OutOfRange(address))?;
+        let end = start.saturating_add(length);
+        let memory_end = self.data.len();
 
-        if end > self.data.len() {
-            return Err(MemoryError::OutOfRange(address));
+        if start < memory_end {
+            let (start_page, _) = self.get_page_and_offset(address);
+            let end_page = end.min(memory_end).div_ceil(self.page_size);
+            if let Some(page_index) =
+                (start_page..end_page).find(|&page_index| !is_page_accessible(self, page_index))
+            {
+                return Err(MemoryError::AccessViolation(mem_address(page_index, 0)));
+            }
         }
-
-        let (start_page, _) = self.get_page_and_offset(address);
-        let (end_page, _) = self.get_page_and_offset((end - 1) as MemAddress);
-
-        if let Some(not_readable_addr) = self.check_not_readable_in_range(start_page..end_page + 1)
-        {
-            return Err(MemoryError::AccessViolation(not_readable_addr));
+        if end > memory_end {
+            let lowest_inaccessible_address = (start.max(memory_end) % MEMORY_SIZE) as MemAddress;
+            return Err(
+                if lowest_inaccessible_address < INIT_ZONE_SIZE as MemAddress {
+                    MemoryError::Forbidden(lowest_inaccessible_address)
+                } else {
+                    MemoryError::AccessViolation(lowest_inaccessible_address)
+                },
+            );
         }
         Ok(start..end)
+    }
+
+    /// Read a byte from a memory cell at the given address.
+    pub fn read_byte(&self, address: MemAddress) -> Result<u8, MemoryError> {
+        let range = self.accessible_range(address, 1, Self::is_page_readable)?;
+        Ok(self.data[range.start])
     }
 
     /// Read a specified number of bytes from memory starting at the given address.
@@ -279,7 +250,7 @@ impl Memory {
         if length == 0 {
             return Ok(Vec::new());
         }
-        let range = self.validate_read(address, length)?;
+        let range = self.accessible_range(address, length, Self::is_page_readable)?;
         Ok(self.data[range].to_vec())
     }
 
@@ -292,28 +263,16 @@ impl Memory {
         if N == 0 {
             return Ok(bytes);
         }
-        let range = self.validate_read(address, N)?;
+        let range = self.accessible_range(address, N, Self::is_page_readable)?;
         bytes.copy_from_slice(&self.data[range]);
         Ok(bytes)
     }
 
     /// Write a byte to a memory cell at the given address.
     pub fn write_byte(&mut self, address: MemAddress, value: u8) -> Result<(), MemoryError> {
-        if address < INIT_ZONE_SIZE as MemAddress {
-            return Err(MemoryError::Forbidden(address));
-        }
-
-        if address as usize >= self.data.len() {
-            return Err(MemoryError::OutOfRange(address));
-        }
-
-        let (page_index, _) = self.get_page_and_offset(address);
-        if self.is_page_writable(page_index) {
-            self.data[address as usize] = value;
-            Ok(())
-        } else {
-            Err(MemoryError::AccessViolation(address))
-        }
+        let range = self.accessible_range(address, 1, Self::is_page_writable)?;
+        self.data[range.start] = value;
+        Ok(())
     }
 
     /// Write a slice of bytes to memory starting at the given address.
@@ -322,28 +281,34 @@ impl Memory {
             return Ok(());
         }
 
-        if address < INIT_ZONE_SIZE as MemAddress {
-            return Err(MemoryError::Forbidden(address));
-        }
+        let range = self.accessible_range(address, bytes.len(), Self::is_page_writable)?;
+        self.data[range].copy_from_slice(bytes);
+        Ok(())
+    }
+}
 
-        let start = address as usize;
-        let end = start
-            .checked_add(bytes.len())
-            .ok_or(MemoryError::OutOfRange(address))?;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error;
 
-        if end > self.data.len() {
-            return Err(MemoryError::OutOfRange(address));
-        }
+    #[test]
+    fn test_access_past_smaller_memory_faults_at_its_end() -> Result<(), Box<dyn Error>> {
+        // An inner VM starts with a memory of size 0, so every cell from `2^16` faults
+        let first_address = INIT_ZONE_SIZE as MemAddress;
+        assert!(matches!(
+            Memory::default().read_byte(first_address),
+            Err(MemoryError::AccessViolation(address)) if address == first_address
+        ));
 
-        let (start_page, _) = self.get_page_and_offset(address);
-        let (end_page, _) = self.get_page_and_offset((end - 1) as MemAddress);
-
-        if let Some(not_writable_addr) = self.check_not_writable_in_range(start_page..end_page + 1)
-        {
-            return Err(MemoryError::AccessViolation(not_writable_addr));
-        }
-
-        self.data[start..end].copy_from_slice(bytes);
+        // A memory of 17 pages whose last page is readable faults at its end
+        let memory_size = 17 * PAGE_SIZE;
+        let mut memory = Memory::new(memory_size, PAGE_SIZE);
+        memory.set_page_range_access(16..17, AccessType::ReadOnly)?;
+        assert!(matches!(
+            memory.read_bytes((memory_size - 2) as MemAddress, 4),
+            Err(MemoryError::AccessViolation(address)) if address == memory_size as MemAddress
+        ));
         Ok(())
     }
 }

@@ -127,6 +127,9 @@ impl VMStateMutator {
                 .write_bytes(*buf_offset, write_data.as_slice())
             {
                 Ok(_) => {}
+                Err(MemoryError::Forbidden(address)) => {
+                    return Err(VMCoreError::ForbiddenMemZone(address))
+                }
                 Err(MemoryError::AccessViolation(address)) => {
                     return Err(VMCoreError::PageFault(VMUtils::page_start_address(address)))
                 }
