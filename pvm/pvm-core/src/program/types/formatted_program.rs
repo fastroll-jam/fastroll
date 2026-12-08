@@ -31,13 +31,8 @@ impl JamDecode for FormattedProgram {
     where
         Self: Sized,
     {
-        // Skip the length-prefixed metadata `m`, which `Y` ignores, after checking its length so that a forged length allocates nothing
+        // Skip the length-prefixed metadata `m`, which `Y` ignores
         let metadata_len = usize::decode(input)?;
-        if metadata_len > input.remaining_len() {
-            return Err(JamCodecError::InputError(format!(
-                "Metadata length ({metadata_len}) exceeds the remaining program blob"
-            )));
-        }
         Vec::<u8>::decode_fixed(input, metadata_len)?;
 
         let static_size = u32::decode_fixed(input, 3)?;

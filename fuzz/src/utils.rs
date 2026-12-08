@@ -19,8 +19,15 @@ impl StreamUtils {
         stream.read_exact(&mut length_buf).await?;
         let message_len = u32::decode_fixed(&mut length_buf.as_slice(), 4)?;
 
-        let mut message_buf = vec![0u8; message_len as usize];
-        stream.read_exact(&mut message_buf).await?;
+        // The length comes from the peer, so the buffer grows only as the message arrives
+        let mut message_buf = Vec::new();
+        (&mut *stream)
+            .take(message_len as u64)
+            .read_to_end(&mut message_buf)
+            .await?;
+        if message_buf.len() != message_len as usize {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+        }
         let message_kind = FuzzMessageKind::decode(&mut message_buf.as_slice())?;
         Ok(message_kind)
     }

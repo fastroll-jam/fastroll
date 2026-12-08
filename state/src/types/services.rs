@@ -512,19 +512,8 @@ impl JamDecode for AccountLookupsEntry {
     where
         Self: Sized,
     {
-        let len = usize::decode(input)?;
-        let mut timeslots = Vec::with_capacity(len);
-        for _ in 0..len {
-            let timeslot = Timeslot::decode_fixed(input, 4)?;
-            timeslots.push(timeslot)
-        }
-
         Ok(Self {
-            value: LimitedVec::<Timeslot, 3>::try_from(timeslots).map_err(|_| {
-                JamCodecError::InvalidSize(
-                    "Invalid timeslots sequence length in AccountLookupsEntry".to_string(),
-                )
-            })?,
+            value: AccountLookupsEntryTimeslots::decode(input)?,
         })
     }
 }
@@ -670,6 +659,17 @@ mod tests {
                 (0x0d, 4),
             ])
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_account_lookups_entry_decode_more_than_3_timeslots_returns_error(
+    ) -> Result<(), Box<dyn Error>> {
+        let length_2_pow_50 = (1usize << 50).encode()?;
+        assert!(matches!(
+            AccountLookupsEntry::decode(&mut length_2_pow_50.as_slice()),
+            Err(JamCodecError::InvalidSize(_))
+        ));
         Ok(())
     }
 }

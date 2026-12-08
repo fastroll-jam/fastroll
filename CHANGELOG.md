@@ -14,6 +14,11 @@ Notable changes to FastRoll, per release. The format is based on [Keep a Changel
 
 ## [Unreleased]
 
+### Fixed
+
+- Check a decoded length against the remaining input before allocating by it, so that malformed input is rejected
+- Read a fuzzer protocol message as it arrives, instead of allocating its whole length before any of it
+
 ## [0.3.0] - 2026-12-06
 
 Graypaper: 0.8.1

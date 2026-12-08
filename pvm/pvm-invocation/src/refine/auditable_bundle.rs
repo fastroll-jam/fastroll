@@ -84,10 +84,7 @@ impl JamDecode for AuditableBundle {
         for work_item in &package.work_items {
             let mut work_item_xts = Vec::with_capacity(work_item.extrinsic_data_info.len());
             for xt_info in &work_item.extrinsic_data_info {
-                let blob_length = xt_info.blob_length as usize;
-                let mut blob = vec![0u8; blob_length];
-                input.read(&mut blob)?;
-                work_item_xts.push(Octets::from_vec(blob));
+                work_item_xts.push(Octets::decode_fixed(input, xt_info.blob_length as usize)?);
             }
             extrinsic_data.push(work_item_xts);
         }
