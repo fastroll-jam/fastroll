@@ -33,7 +33,7 @@ cargo run --features "tiny,allow-future-timeslots" -- fuzz --socket "/tmp/jam_ta
 |---|---|
 | `tiny` | Selects the [tiny](https://docs.jamcha.in/basics/chain-spec/tiny) chain spec. |
 | `full` | Selects the [full](https://docs.jamcha.in/basics/chain-spec/full) chain spec, also used when no chain spec feature is on. |
-| `fuzz` | Selects the `fuzz` chain spec of [jam-fuzzing #215](https://github.com/jam-conformance/jam-fuzzing/issues/215), the full spec with 85 cores, up to 255 validators and shorter periods. |
+| `fuzz` | Selects the `fuzz` chain spec of [jam-fuzzing #215](https://github.com/jam-conformance/jam-fuzzing/issues/215) as shrunk by [jam-fuzzing #237](https://github.com/jam-conformance/jam-fuzzing/pull/237), the full spec with 17 cores, up to 51 validators and shorter periods. |
 | `allow-future-timeslots` | Accepts blocks whose timeslot is ahead of the wall clock, as a fuzz target needs. |
 
 A build enables at most one chain spec feature, so `--all-features` does not build.

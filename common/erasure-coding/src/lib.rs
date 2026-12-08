@@ -255,14 +255,14 @@ mod tests {
     }
 
     #[test]
-    fn test_recover_from_recovery_chunks_of_255_validators() -> Result<(), Box<dyn Error>> {
-        // The largest `fuzz` set, whose rate falls back to `d(255) = 76` original chunks.
-        let codec = ErasureCodec::new(255);
-        assert_eq!(codec.msg_chunks(), 76);
+    fn test_recover_from_recovery_chunks_of_48_validators() -> Result<(), Box<dyn Error>> {
+        // The largest `fuzz` set whose rate falls back. It has `d(48) = 12` original chunks instead of `v/3 + 1 = 17`.
+        let codec = ErasureCodec::new(48);
+        assert_eq!(codec.msg_chunks(), 12);
         let data: Vec<u8> = (0..SEGMENT_SIZE).map(|i| (i % 251) as u8).collect();
         let chunks = codec.erasure_encode(&data)?;
 
-        // Keep only the last `d(255)` chunks, which are all recovery chunks.
+        // Keep only the last `d(48)` chunks, which are all recovery chunks.
         let first_kept_chunk_index = codec.total_chunks() - codec.msg_chunks();
         let kept_chunks = chunks
             .into_iter()

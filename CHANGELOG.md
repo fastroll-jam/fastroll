@@ -20,6 +20,10 @@ Notable changes to FastRoll, per release. The format is based on [Keep a Changel
 - Read a fuzzer protocol message as it arrives, instead of allocating its whole length before any of it
 - Exit with a page fault or a panic, as the GP memory-access rule gives, on a PVM load or store across `2^32` or to the empty memory of an inner VM, instead of failing the block
 
+### Changed
+
+- Shrink the `fuzz` chain spec to 17 cores and up to 51 validators, with `E = 30`, `Y = 25`, the `tiny` values of `D` and `L`, which limit the fuzzer `Ancestry` to 24 items, and `G_T = G_A · C` ([jam-conformance/jam-fuzzing#237](https://github.com/jam-conformance/jam-fuzzing/pull/237))
+
 ## [0.3.0] - 2026-12-06
 
 Graypaper: 0.8.1

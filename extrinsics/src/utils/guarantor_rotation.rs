@@ -137,7 +137,7 @@ mod tests {
     #[test]
     fn test_permute_assigns_three_validators_to_each_covered_core() -> Result<(), Box<dyn Error>> {
         let entropy = Hash32::new([7; 32]);
-        for validator_count in [6, 9, 255] {
+        for validator_count in [6, 9, 51] {
             let covered_core_count = (validator_count / 3) as CoreIndex;
             let expected_validator_counts: BTreeMap<CoreIndex, usize> = (0..covered_core_count)
                 .map(|core_index| (core_index, 3))
