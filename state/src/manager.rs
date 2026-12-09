@@ -748,6 +748,20 @@ impl StateManager {
         Ok(Some(state_encoded))
     }
 
+    /// Reads a state entry from the DB and decodes it, without caching it.
+    async fn retrieve_state_entry<T>(
+        &self,
+        state_key: &StateKey,
+    ) -> Result<Option<T>, StateManagerError>
+    where
+        T: StateComponent,
+    {
+        let Some(state_data) = self.retrieve_state_encoded(state_key).await? else {
+            return Ok(None);
+        };
+        Ok(Some(T::decode(&mut state_data.as_slice())?))
+    }
+
     /// Collects all dirty cache entries after state transition, then prepares artifacts for
     /// the state commitment which can be staged and then commited later.
     pub async fn prepare_dirty_cache_commit(
@@ -872,6 +886,7 @@ impl StateManager {
 
     /// Gets a state entry prior to state mutation, by either referencing `clean_snapshot` of
     /// state cache or directly retrieving the clean value from the DB.
+    /// The snapshot of an entry added since the last commit is the added value, so account entries are read by `get_clean_account_state_entry`.
     async fn get_clean_state_entry_internal<T>(
         &self,
         state_key: &StateKey,
@@ -885,11 +900,9 @@ impl StateManager {
         }
 
         // Retrieve the state from the DB
-        let Some(state_data) = self.retrieve_state_encoded(state_key).await? else {
+        let Some(state_entry) = self.retrieve_state_entry::<T>(state_key).await? else {
             return Ok(None);
         };
-
-        let state_entry = T::decode(&mut state_data.as_slice())?;
         // Insert the entry into the cache
         self.insert_clean_cache_entry_and_snapshot(state_key, state_entry.clone());
         Ok(Some(state_entry))
@@ -922,11 +935,9 @@ impl StateManager {
         }
 
         // The state entry not found from the cache; retrieve it from the DB
-        let Some(state_data) = self.retrieve_state_encoded(state_key).await? else {
+        let Some(state_entry) = self.retrieve_state_entry::<T>(state_key).await? else {
             return Ok(None);
         };
-
-        let state_entry = T::decode(&mut state_data.as_slice())?;
         // Insert the entry into the cache
         self.insert_clean_cache_entry_and_snapshot(state_key, state_entry.clone());
         Ok(Some(state_entry))
@@ -1057,6 +1068,9 @@ impl StateManager {
         self.get_state_entry_internal(state_key).await // account state key could not be initialized yet
     }
 
+    /// Gets the prior value of an account state entry (e.g. in the prior `δ`), which is the value in the DB.
+    /// An entry added in the block keeps the added value as its cache snapshot, also after it is removed again.
+    /// So a dirty entry is read from the DB, and not cached, because its cache slot holds the posterior value.
     async fn get_clean_account_state_entry<T>(
         &self,
         state_key: &StateKey,
@@ -1064,6 +1078,13 @@ impl StateManager {
     where
         T: AccountStateComponent,
     {
+        if self
+            .cache
+            .get_entry(state_key)
+            .is_some_and(|entry| entry.is_dirty())
+        {
+            return self.retrieve_state_entry(state_key).await;
+        }
         self.get_clean_state_entry_internal(state_key).await // account state key could not be initialized yet
     }
 

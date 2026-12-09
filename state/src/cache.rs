@@ -25,6 +25,7 @@ pub(crate) enum CacheEntryStatus {
 #[derive(Debug, Clone)]
 pub struct CacheEntry {
     /// Cached snapshot of clean state entry, synchronized with the DB.
+    /// An entry added since the last commit holds the added value instead, also after it is removed again.
     pub(crate) clean_snapshot: Arc<StateEntryType>,
     /// Latest state cache entry value.
     pub(crate) value: Arc<StateEntryType>,

@@ -18,8 +18,8 @@ use std::{collections::HashSet, sync::Arc};
 ///
 /// ## Entry Validation
 /// - No duplicate entries are allowed within the extrinsic.
-/// - Each entry must not be already integrated to the corresponding service account's state.
-///   Thus, the solicited data must not exist in the service account's preimage lookup tables.
+/// - Each preimage must be requested by its service and not yet provided, both in the prior `δ`.
+///   So its lookups entry is empty and its preimage is absent, even if the block has changed them by accumulation.
 pub struct PreimagesXtValidator {
     state_manager: Arc<StateManager>,
 }
@@ -188,8 +188,93 @@ mod tests {
 
     mod validate_tests {
         use super::*;
-        use fr_state::test_utils::init_db_and_manager;
+        use fr_common::LookupsKey;
+        use fr_state::{
+            cache::StateMut,
+            test_utils::init_db_and_manager,
+            types::{AccountLookupsEntry, AccountPreimagesEntry, Timeslot},
+        };
         use tempfile::tempdir;
+
+        fn preimages_xt_entry() -> PreimagesXtEntry {
+            PreimagesXtEntry {
+                service_id: 0,
+                preimage_data: Octets::from_vec(vec![1, 2, 3]),
+            }
+        }
+
+        fn lookups_key(entry: &PreimagesXtEntry) -> Result<LookupsKey, Box<dyn Error>> {
+            Ok((
+                hash::<Blake2b256>(&entry.preimage_data)?,
+                entry.preimage_data_len() as u32,
+            ))
+        }
+
+        #[tokio::test]
+        async fn test_preimage_requested_in_prior_state_and_provided_in_block_is_valid(
+        ) -> Result<(), Box<dyn Error>> {
+            let temp_dir = tempdir()?;
+            let (_header_db, state_manager) = init_db_and_manager(temp_dir.path().join("db"));
+            let entry = preimages_xt_entry();
+            let lookups_key = lookups_key(&entry)?;
+            state_manager
+                .add_account_lookups_entry(
+                    entry.service_id,
+                    lookups_key.clone(),
+                    AccountLookupsEntry::default(),
+                )
+                .await?;
+            state_manager.commit_dirty_cache().await?;
+
+            // Accumulation in the block provides the preimage
+            state_manager
+                .with_mut_account_lookups_entry(
+                    StateMut::Update,
+                    entry.service_id,
+                    lookups_key.clone(),
+                    |lookups| lookups.value.try_push(Timeslot::new(1)),
+                )
+                .await?;
+            state_manager
+                .add_account_preimages_entry(
+                    entry.service_id,
+                    &lookups_key.0,
+                    AccountPreimagesEntry::new(entry.preimage_data.clone()),
+                )
+                .await?;
+
+            let validator = PreimagesXtValidator::new(Arc::new(state_manager));
+            validator
+                .validate(&PreimagesXt { items: vec![entry] })
+                .await?;
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn test_preimage_requested_in_block_is_not_solicited() -> Result<(), Box<dyn Error>> {
+            let temp_dir = tempdir()?;
+            let (_header_db, state_manager) = init_db_and_manager(temp_dir.path().join("db"));
+            let entry = preimages_xt_entry();
+
+            // Accumulation in the block requests the preimage
+            state_manager
+                .add_account_lookups_entry(
+                    entry.service_id,
+                    lookups_key(&entry)?,
+                    AccountLookupsEntry::default(),
+                )
+                .await?;
+
+            let validator = PreimagesXtValidator::new(Arc::new(state_manager));
+            let result = validator
+                .validate(&PreimagesXt { items: vec![entry] })
+                .await;
+            assert!(
+                matches!(result, Err(XtError::PreimageNotSolicited(_))),
+                "{result:?}"
+            );
+            Ok(())
+        }
 
         #[tokio::test]
         async fn test_preimages_beyond_data_size_limit_are_rejected() -> Result<(), Box<dyn Error>>
