@@ -18,6 +18,7 @@ Notable changes to FastRoll, per release. The format is based on [Keep a Changel
 
 - Treat a memory range of size 0 as readable and writable at any offset in `bless`, `fetch`, `info`, `read`, `lookup`, `historical_lookup`, `export`, `provide`, `peek` and `poke`, as the GP does, instead of panicking or returning `OOB` for an offset of `2^32` or more
 - Reject a verdict whose epoch index is later than the epoch of the prior timeslot, since the GP allows only that epoch and the one before it
+- Validate the preimages extrinsic against the prior account state, so that a block is no longer rejected for a preimage that accumulation in the same block has provided, nor accepted for one that it has only requested
 
 ## [0.3.1] - 2026-12-08
 
