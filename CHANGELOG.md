@@ -14,12 +14,16 @@ Notable changes to FastRoll, per release. The format is based on [Keep a Changel
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-09
+
+Graypaper: 0.8.1
+
 ### Fixed
 
 - Treat a memory range of size 0 as readable and writable at any offset in `bless`, `fetch`, `info`, `read`, `lookup`, `historical_lookup`, `export`, `provide`, `peek` and `poke`, as the GP does, instead of panicking or returning `OOB` for an offset of `2^32` or more
+- Return `HUH` from `pages` for a page range that ends at `2^64` or more, instead of letting the end wrap around
 - Reject a verdict whose epoch index is later than the epoch of the prior timeslot, since the GP allows only that epoch and the one before it
 - Validate the preimages extrinsic against the prior account state, so that a block is no longer rejected for a preimage that accumulation in the same block has provided, nor accepted for one that it has only requested
-- Return `HUH` from `pages` for a page range that ends at `2^64` or more, instead of letting the end wrap around
 
 ## [0.3.1] - 2026-12-08
 
@@ -465,7 +469,8 @@ Graypaper: 0.7.0
 
 - First public binary release of the fuzz target
 
-[Unreleased]: https://github.com/fastroll-jam/fastroll/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/fastroll-jam/fastroll/compare/v0.3.2...HEAD
+[0.3.2]: https://github.com/fastroll-jam/fastroll/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/fastroll-jam/fastroll/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/fastroll-jam/fastroll/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/fastroll-jam/fastroll/compare/v0.1.38...v0.2.0
