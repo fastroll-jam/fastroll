@@ -67,7 +67,7 @@ pub enum XtError {
     InvalidCulpritsGuarantorKey(String),
     #[error("Fault auditor key is not part of the active or past set. Validator Ed25519 key: {0}")]
     InvalidFaultsAuditorKey(String),
-    #[error("Epoch index of the verdict is older than the previous epoch. Epoch index: {0}, Current epoch index: {1}")]
+    #[error("Epoch index of the verdict is neither the epoch of the prior timeslot nor the one before it. Epoch index: {0}, Epoch of the prior timeslot: {1}")]
     InvalidJudgmentsAge(u32, u32),
     #[error(
         "Report hash of culprit entry is not in the posterior bad set. Validator Ed25519 key: {0}"

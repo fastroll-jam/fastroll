@@ -35,9 +35,9 @@ use std::{collections::HashSet, sync::Arc};
 ///     - All `voter_signature`s in `judgments` must be valid Ed25519 signatures of the work report
 ///       hash, signed by the corresponding public keys of the `voter`s,
 ///       which must be part of either the `ActiveSet` or the `PastSet`.
-///     - `epoch_index` of verdicts must match either the current epoch or the previous epoch.
+///     - `epoch_index` of verdicts must be the epoch of the prior timeslot `τ` or the one before it.
 ///     - Each verdict entry must have exactly `⌊2/3|k|⌋ + 1` judgments, where `k` is the `ActiveSet` for
-///       the current epoch and the `PastSet` for the previous epoch.
+///       the epoch of `τ` and the `PastSet` for the one before it.
 ///     - Its positive judgments must be zero, `⌊|k|/3⌋`, or all of them.
 /// - `culprits` and `faults`
 ///     - Offender signatures must be valid Ed25519 signatures of the work report hash,
@@ -195,16 +195,14 @@ impl DisputesXtValidator {
         all_past_report_hashes: &[Hash32],
         extrinsic: &DisputesXt,
     ) -> Result<(), XtError> {
-        // Check if verdicts contain entries with epoch index older than the previous epoch
-        if entry.epoch_index + 1 < prior_timeslot.epoch() {
-            return Err(XtError::InvalidJudgmentsAge(
-                entry.epoch_index,
-                prior_timeslot.epoch(),
-            ));
+        // The verdict epoch index must be the epoch of the prior timeslot or the one before it.
+        let prior_epoch = prior_timeslot.epoch();
+        if !(prior_epoch.saturating_sub(1)..=prior_epoch).contains(&entry.epoch_index) {
+            return Err(XtError::InvalidJudgmentsAge(entry.epoch_index, prior_epoch));
         }
 
         // `k`: The validator set that signs the verdict epoch.
-        let validator_set = if entry.epoch_index == prior_timeslot.epoch() {
+        let validator_set = if entry.epoch_index == prior_epoch {
             &active_set.0
         } else {
             &past_set.0
@@ -501,6 +499,40 @@ mod tests {
                 sets.bad_set,
                 HashSet::from([report_hash(2), report_hash(5)])
             );
+            Ok(())
+        }
+    }
+
+    mod validate_verdicts_entry_tests {
+        use super::*;
+        use fr_common::EPOCH_LENGTH;
+
+        #[tokio::test]
+        async fn test_verdict_epoch_index_later_than_prior_timeslot_epoch(
+        ) -> Result<(), Box<dyn Error>> {
+            let prior_epoch = 3;
+            let prior_timeslot = Timeslot::new(prior_epoch * EPOCH_LENGTH as u32);
+            let cases = [
+                ("next epoch", prior_epoch + 1),
+                ("largest epoch index", u32::MAX),
+            ];
+            for (case, epoch_index) in cases {
+                let mut entry = verdict(report_hash(4), &[true, true, true])?;
+                entry.epoch_index = epoch_index;
+                let result = DisputesXtValidator::validate_verdicts_entry(
+                    &entry,
+                    &ActiveSet::default(),
+                    &PastSet::default(),
+                    &prior_timeslot,
+                    &[],
+                    &DisputesXt::default(),
+                )
+                .await;
+                assert!(
+                    matches!(result, Err(XtError::InvalidJudgmentsAge(..))),
+                    "{case}: {result:?}"
+                );
+            }
             Ok(())
         }
     }
