@@ -6,7 +6,9 @@ use crate::{
     host_functions::{
         accumulate::AccumulateHostFunction,
         host_function_gas_costs::*,
-        test_utils::{InvocationContextBuilder, MockStateManager, VMStateBuilder},
+        test_utils::{
+            InvocationContextBuilder, MockStateManager, VMStateBuilder, OFFSET_BEYOND_MEMORY,
+        },
         HostCallResult, HostCallReturnCode,
     },
 };
@@ -356,6 +358,29 @@ mod bless_tests {
         setup_tracing();
         let fixture = BlessTestFixture::default();
         let vm = fixture.prepare_vm()?;
+
+        let (res, context) = fixture.invoke_bless(&vm).await?;
+        assert_eq!(
+            res,
+            BlessTestFixture::host_call_result_continue(&vm, HostCallReturnCode::OK)
+        );
+        fixture.assert_privileges_blessed(context.get_accumulate_x().unwrap());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_bless_no_always_accumulate_services_at_offset_beyond_memory(
+    ) -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        let fixture = BlessTestFixture {
+            always_accumulate_services: AlwaysAccumulateServices::new(),
+            ..Default::default()
+        };
+        let vm = fixture
+            .prepare_vm_builder()?
+            .with_reg(11, OFFSET_BEYOND_MEMORY)
+            .with_mem_readable_range(fixture.mem_readable_range_assign())?
+            .build();
 
         let (res, context) = fixture.invoke_bless(&vm).await?;
         assert_eq!(
@@ -1393,14 +1418,14 @@ mod designate_tests {
     async fn test_designate_zero_validators_at_offset_beyond_memory() -> Result<(), Box<dyn Error>>
     {
         setup_tracing();
-        // The empty range of `z = 0` is readable even at an offset beyond the 32-bit address space.
+        // The empty range of `z = 0` is readable even at an offset beyond memory.
         let fixture = DesignateTestFixture {
             validator_count: 0,
             ..Default::default()
         };
         let vm = fixture
             .prepare_vm_builder()?
-            .with_reg(7, 1u64 << 32)
+            .with_reg(7, OFFSET_BEYOND_MEMORY)
             .build();
         let (res, new_staging_set) = fixture.invoke_designate(&vm).await?;
         assert_eq!(res, DesignateTestFixture::host_call_result_huh(&vm));
@@ -5798,6 +5823,36 @@ mod provide_tests {
         )
         .await?;
         assert_eq!(res, ProvideTestFixture::host_call_result_panic(&vm));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_provide_empty_preimage_at_offset_beyond_memory() -> Result<(), Box<dyn Error>> {
+        setup_tracing();
+        // The service does not exist
+        let fixture = ProvideTestFixture::default();
+        let vm = VMStateBuilder::builder()
+            .with_gas_counter(100_000)
+            .with_reg(7, fixture.provide_service)
+            .with_reg(8, OFFSET_BEYOND_MEMORY)
+            .with_reg(9, 0u64)
+            .build();
+        let state_provider = Arc::new(fixture.prepare_state_provider_no_account());
+        let mut context = fixture
+            .prepare_invocation_context(state_provider.clone())
+            .await?;
+
+        let res = AccumulateHostFunction::<MockStateManager>::host_provide(
+            fixture.accumulate_host,
+            &vm,
+            state_provider,
+            &mut context,
+        )
+        .await?;
+        assert_eq!(
+            res,
+            HostCallResult::continue_with_return_code_and_gas(HostCallReturnCode::WHO, gas(&vm))
+        );
         Ok(())
     }
 }

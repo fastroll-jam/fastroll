@@ -38,6 +38,9 @@ use std::{
     sync::Arc,
 };
 
+/// An offset of `2^32`, beyond the 32-bit memory. The empty range of size 0 there is still readable and writable.
+pub(crate) const OFFSET_BEYOND_MEMORY: RegValue = 1 << 32;
+
 #[derive(Default)]
 struct MockAccountState {
     metadata: AccountMetadata,
