@@ -562,7 +562,7 @@ impl StateManager {
         self.cache.insert_entry(
             state_key.clone(),
             CacheEntry {
-                clean_snapshot: Arc::new(StateEntryType::Raw(Octets::from_vec(state_val.clone()))),
+                clean_snapshot: None,
                 value: Arc::new(StateEntryType::Raw(Octets::from_vec(state_val))),
                 status: CacheEntryStatus::Dirty(StateMut::Add),
             },
@@ -582,7 +582,7 @@ impl StateManager {
         self.cache.insert_entry(
             state_key.clone(),
             CacheEntry {
-                clean_snapshot: Arc::new(StateEntryType::Raw(Octets::from_vec(old_state))),
+                clean_snapshot: Some(Arc::new(StateEntryType::Raw(Octets::from_vec(old_state)))),
                 value: Arc::new(StateEntryType::Raw(Octets::from_vec(new_val))),
                 status: CacheEntryStatus::Dirty(StateMut::Update),
             },
@@ -602,23 +602,11 @@ impl StateManager {
             state_key.clone(),
             CacheEntry {
                 value: Arc::new(StateEntryType::Raw(Octets::default())),
-                clean_snapshot: Arc::new(StateEntryType::Raw(Octets::from_vec(old_state))),
+                clean_snapshot: Some(Arc::new(StateEntryType::Raw(Octets::from_vec(old_state)))),
                 status: CacheEntryStatus::Dirty(StateMut::Remove),
             },
         );
         Ok(())
-    }
-
-    fn get_clean_cache_snapshot_as_state<T>(&self, state_key: &StateKey) -> Option<T>
-    where
-        T: StateComponent,
-    {
-        if let Some(entry) = self.cache.get_entry(state_key) {
-            if let Some(state_entry) = T::from_entry_type(&entry.clean_snapshot) {
-                return Some(state_entry.clone());
-            }
-        }
-        None
     }
 
     // Note: test-only
@@ -884,9 +872,8 @@ impl StateManager {
         self.cache.rollback_dirty_cache()
     }
 
-    /// Gets a state entry prior to state mutation, by either referencing `clean_snapshot` of
-    /// state cache or directly retrieving the clean value from the DB.
-    /// The snapshot of an entry added since the last commit is the added value, so account entries are read by `get_clean_account_state_entry`.
+    /// Gets the prior value of a state entry (e.g. `ρ`), which is the value in the DB until the next commit.
+    /// Reads `clean_snapshot` of the cache entry, or the DB when the key is not cached.
     async fn get_clean_state_entry_internal<T>(
         &self,
         state_key: &StateKey,
@@ -895,8 +882,14 @@ impl StateManager {
         T: StateComponent,
     {
         // Check the cache
-        if let Some(clean_snapshot) = self.get_clean_cache_snapshot_as_state(state_key) {
-            return Ok(Some(clean_snapshot));
+        if let Some(entry) = self.cache.get_entry(state_key) {
+            let Some(clean_snapshot) = entry.clean_snapshot else {
+                return Ok(None); // the DB holds no value for the key
+            };
+            // A test-only `Raw` snapshot is not typed, so the value is read from the DB below
+            if let Some(state_entry) = T::from_entry_type(&clean_snapshot) {
+                return Ok(Some(state_entry.clone()));
+            }
         }
 
         // Retrieve the state from the DB
@@ -997,12 +990,16 @@ impl StateManager {
             )));
         }
 
-        let state_entry_type = Arc::new(state_entry.into_entry_type());
+        // Keeps the value in the DB of an entry removed since the last commit
+        let clean_snapshot = self
+            .cache
+            .get_entry(state_key)
+            .and_then(|entry| entry.clean_snapshot);
         self.cache.insert_entry(
             state_key.clone(),
             CacheEntry {
-                clean_snapshot: state_entry_type.clone(),
-                value: state_entry_type,
+                clean_snapshot,
+                value: Arc::new(state_entry.into_entry_type()),
                 status: CacheEntryStatus::Dirty(StateMut::Add),
             },
         );
@@ -1068,9 +1065,6 @@ impl StateManager {
         self.get_state_entry_internal(state_key).await // account state key could not be initialized yet
     }
 
-    /// Gets the prior value of an account state entry (e.g. in the prior `δ`), which is the value in the DB.
-    /// An entry added in the block keeps the added value as its cache snapshot, also after it is removed again.
-    /// So a dirty entry is read from the DB, and not cached, because its cache slot holds the posterior value.
     async fn get_clean_account_state_entry<T>(
         &self,
         state_key: &StateKey,
@@ -1078,13 +1072,6 @@ impl StateManager {
     where
         T: AccountStateComponent,
     {
-        if self
-            .cache
-            .get_entry(state_key)
-            .is_some_and(|entry| entry.is_dirty())
-        {
-            return self.retrieve_state_entry(state_key).await;
-        }
         self.get_clean_state_entry_internal(state_key).await // account state key could not be initialized yet
     }
 
