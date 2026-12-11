@@ -24,9 +24,9 @@ pub(crate) enum CacheEntryStatus {
 
 #[derive(Debug, Clone)]
 pub struct CacheEntry {
-    /// Cached snapshot of clean state entry, synchronized with the DB.
-    /// An entry added since the last commit holds the added value instead, also after it is removed again.
-    pub(crate) clean_snapshot: Arc<StateEntryType>,
+    /// Value of the entry in the DB, which is the prior state until the next commit.
+    /// `None` when the DB holds no value for the key (e.g. an entry added since the last commit).
+    pub(crate) clean_snapshot: Option<Arc<StateEntryType>>,
     /// Latest state cache entry value.
     pub(crate) value: Arc<StateEntryType>,
     /// State cache status (Clean or Dirty).
@@ -37,7 +37,7 @@ impl CacheEntry {
     pub fn new(value: StateEntryType) -> Self {
         let value = Arc::new(value);
         Self {
-            clean_snapshot: value.clone(),
+            clean_snapshot: Some(value.clone()),
             value,
             status: CacheEntryStatus::Clean,
         }
@@ -51,14 +51,16 @@ impl CacheEntry {
         self.status = CacheEntryStatus::Dirty(state_mut);
     }
 
-    fn revert_to_clean(&mut self) {
-        self.value = self.clean_snapshot.clone();
+    /// Reverts the entry to its value in the DB, or returns `None` when the DB holds no value for it.
+    fn into_clean(mut self) -> Option<Self> {
+        self.value = self.clean_snapshot.clone()?;
         self.status = CacheEntryStatus::Clean;
+        Some(self)
     }
 
     pub fn mark_clean_and_snapshot(&mut self) {
         self.status = CacheEntryStatus::Clean;
-        self.clean_snapshot = self.value.clone(); // snapshot clean value
+        self.clean_snapshot = Some(self.value.clone()); // snapshot clean value
     }
 }
 
@@ -242,22 +244,17 @@ impl StateCache {
         self.inner.sync();
     }
 
-    /// Rolls back all dirty cache entries to the clean status.
-    /// `Add`ed entries will be explicitly evicted from the state cache.
-    /// `Update`d or `Remove`d entries will be reverted back to the clean snapshot.
+    /// Rolls back all dirty cache entries to their values in the DB.
+    /// Entries that the DB holds no value for (e.g. entries added since the last commit) are evicted from the state cache.
     pub(crate) fn rollback_dirty_cache(&self) {
         let dirty_keys = self.get_dirty_state_keys();
         dirty_keys.into_iter().for_each(|key| {
-            if let Some(mut entry) = self.get_entry(&key) {
+            if let Some(entry) = self.get_entry(&key) {
                 match entry.status {
-                    CacheEntryStatus::Dirty(StateMut::Add) => {
-                        self.inner.invalidate(&key);
-                    }
-                    CacheEntryStatus::Dirty(StateMut::Update)
-                    | CacheEntryStatus::Dirty(StateMut::Remove) => {
-                        entry.revert_to_clean();
-                        self.insert_entry(key, entry);
-                    }
+                    CacheEntryStatus::Dirty(_) => match entry.into_clean() {
+                        Some(clean_entry) => self.insert_entry(key, clean_entry),
+                        None => self.inner.invalidate(&key),
+                    },
                     CacheEntryStatus::Clean => {
                         tracing::warn!(
                             "Dirty state cache key points to clean entry. StateKey={}",
@@ -327,7 +324,7 @@ mod tests {
         cache.insert_entry(
             key.clone(),
             CacheEntry {
-                clean_snapshot: Arc::new(StateEntryType::Raw(prior_octets.clone())),
+                clean_snapshot: Some(Arc::new(StateEntryType::Raw(prior_octets.clone()))),
                 value: Arc::new(StateEntryType::Raw(posterior_octets.clone())),
                 status: CacheEntryStatus::Dirty(StateMut::Update),
             },
@@ -342,6 +339,45 @@ mod tests {
         assert!(
             matches!(entry.value.as_ref(), StateEntryType::Raw(octets) if octets == &posterior_octets)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_rollback_reverts_entry_in_db_and_evicts_entry_absent_from_db(
+    ) -> Result<(), Box<dyn Error>> {
+        let cache = StateCache::new(16);
+        let raw_entry = |octet: u8| Arc::new(StateEntryType::Raw(Octets::from_vec(vec![octet])));
+        // A committed entry removed and then added again since the last commit
+        let readded_key = StateKey::new([1u8; STATE_KEY_SIZE]);
+        cache.insert_entry(
+            readded_key.clone(),
+            CacheEntry {
+                clean_snapshot: Some(raw_entry(1)),
+                value: raw_entry(2),
+                status: CacheEntryStatus::Dirty(StateMut::Add),
+            },
+        );
+        // An entry added and then removed since the last commit
+        let removed_key = StateKey::new([2u8; STATE_KEY_SIZE]);
+        cache.insert_entry(
+            removed_key.clone(),
+            CacheEntry {
+                clean_snapshot: None,
+                value: raw_entry(3),
+                status: CacheEntryStatus::Dirty(StateMut::Remove),
+            },
+        );
+
+        cache.rollback_dirty_cache();
+
+        let readded_entry = cache
+            .get_entry(&readded_key)
+            .ok_or("cache entry must exist")?;
+        assert_eq!(readded_entry.status, CacheEntryStatus::Clean);
+        assert!(
+            matches!(readded_entry.value.as_ref(), StateEntryType::Raw(octets) if octets.as_slice() == [1])
+        );
+        assert!(cache.get_entry(&removed_key).is_none());
         Ok(())
     }
 }

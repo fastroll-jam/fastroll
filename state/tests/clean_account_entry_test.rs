@@ -1,4 +1,4 @@
-//! Tests that `get_account_*_clean` reads the prior value of an account entry that a block adds or removes.
+//! Tests that the state cache keeps the prior value of an account entry that a block adds or removes, for `get_account_*_clean` and for a rollback.
 use fr_common::{Hash32, Octets, PreimagesKey, ServiceId};
 use fr_state::{
     cache::StateMut, error::StateManagerError, manager::StateManager,
@@ -89,5 +89,21 @@ async fn test_clean_read_of_committed_entry_removed_then_added_in_block(
         .get_account_preimages_entry(SERVICE_ID, &preimages_key())
         .await?;
     assert_eq!(posterior, Some(preimages_entry(2)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_rollback_of_entry_added_then_removed_in_block() -> Result<(), Box<dyn Error>> {
+    let (_temp_dir, state_manager) = new_state_manager();
+    state_manager
+        .add_account_preimages_entry(SERVICE_ID, &preimages_key(), preimages_entry(1))
+        .await?;
+    remove_preimages_entry(&state_manager).await?;
+    state_manager.rollback_dirty_cache();
+
+    let entry = state_manager
+        .get_account_preimages_entry(SERVICE_ID, &preimages_key())
+        .await?;
+    assert_eq!(entry, None);
     Ok(())
 }

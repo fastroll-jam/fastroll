@@ -90,6 +90,8 @@ impl RingCacheHarness {
                 ticket_accumulator: TicketAccumulator::default(),
             })
             .await?;
+        // The genesis state is the prior state of the first block
+        manager.commit_dirty_cache().await?;
 
         Ok(Self {
             manager,
