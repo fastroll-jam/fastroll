@@ -952,18 +952,15 @@ impl StateManager {
             return Err(StateManagerError::WrongStateMutType);
         }
 
-        let state_exists = self
-            .get_state_entry_internal::<T>(state_key)
-            .await?
-            .is_some();
-
-        if !state_exists {
+        // `with_mut_entry` uses this value only when the key holds no dirty entry, so that it is the value in the DB
+        let Some(clean_value) = self.get_state_entry_internal::<T>(state_key).await? else {
             return Err(StateManagerError::StateKeyNotInitialized(
                 state_key.encode_hex(),
             ));
-        }
+        };
 
-        self.cache.with_mut_entry(state_key, state_mut, f)
+        self.cache
+            .with_mut_entry(state_key, clean_value, state_mut, f)
     }
 
     async fn add_state_entry_internal<T>(

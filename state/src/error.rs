@@ -11,8 +11,6 @@ use thiserror::Error;
 pub enum StateManagerError {
     #[error("State key not initialized ({0})")]
     StateKeyNotInitialized(String),
-    #[error("Cache entry not found")]
-    CacheEntryNotFound,
     #[error("Cache entry is clean")]
     NotDirtyCache,
     #[error("Unexpected entry type")]

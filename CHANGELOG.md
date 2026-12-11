@@ -14,6 +14,10 @@ Notable changes to FastRoll, per release. The format is based on [Keep a Changel
 
 ## [Unreleased]
 
+### Fixed
+
+- Keep uncommitted state changes apart from the bounded state cache, whose eviction could drop a change from later reads and from the commit, or fail a state update with `CacheEntryNotFound`
+
 ## [0.3.2] - 2026-12-09
 
 Graypaper: 0.8.1
