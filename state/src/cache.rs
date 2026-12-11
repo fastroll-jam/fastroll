@@ -3,10 +3,10 @@ use crate::{
     error::StateManagerError,
     state_utils::{StateComponent, StateEntryType},
 };
-use fr_common::{ByteEncodable, StateKey};
+use fr_common::StateKey;
 use mini_moka::sync::{Cache, ConcurrentCacheExt};
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     sync::{Arc, Mutex, MutexGuard},
 };
 #[derive(Debug, Clone, PartialEq)]
@@ -64,86 +64,74 @@ impl CacheEntry {
     }
 }
 
-/// A thread-safe mapping from state keys to their corresponding cache entries.
+/// State entries cached by `StateManager`, shared by the STFs of a block.
+///
+/// Clean entries hold values in the DB and are evicted by the cache policy.
+/// Dirty entries hold changes since the last commit and stay until a commit or a rollback.
 pub struct StateCache {
-    /// A state cache which ensures that dirty cache entries never get evicted.
+    /// Clean entries, bounded by the max capacity.
     inner: Cache<StateKey, CacheEntry>,
-    /// Tracks state keys of all "dirty" cache entries.
-    dirty_keys: Mutex<HashSet<StateKey>>,
+    /// Dirty entries, kept apart from `inner` because its admission policy may evict any entry.
+    dirty_entries: Mutex<HashMap<StateKey, CacheEntry>>,
 }
 
 impl StateCache {
-    /// Creates a `StateCache` with the given max capacity.
-    /// Cache entries with `Dirty` status never gets evicted since they have zero weight.
+    /// Creates a `StateCache` that holds at most `max_capacity` clean entries.
     pub fn new(max_capacity: usize) -> Self {
         Self {
-            inner: Cache::builder()
-                .weigher(|_key, entry: &CacheEntry| -> u32 { u32::from(!entry.is_dirty()) })
-                .max_capacity(max_capacity as u64)
-                .build(),
-            dirty_keys: Mutex::new(HashSet::new()),
+            inner: Cache::new(max_capacity as u64),
+            dirty_entries: Mutex::new(HashMap::new()),
         }
     }
 
-    fn dirty_keys_guard(&self) -> MutexGuard<'_, HashSet<StateKey>> {
-        self.dirty_keys.lock().unwrap_or_else(|poisoned| {
-            tracing::error!("State cache dirty_keys lock poisoned; continuing with inner data");
+    fn dirty_entries_guard(&self) -> MutexGuard<'_, HashMap<StateKey, CacheEntry>> {
+        self.dirty_entries.lock().unwrap_or_else(|poisoned| {
+            tracing::error!("State cache dirty_entries lock poisoned; continuing with inner data");
             poisoned.into_inner()
         })
     }
 
-    fn get_dirty_state_keys(&self) -> Vec<StateKey> {
-        let guard = self.dirty_keys_guard();
-        guard.iter().cloned().collect()
-    }
-
-    fn insert_to_dirty_state_key_set(&self, state_key: StateKey) {
-        self.dirty_keys_guard().insert(state_key);
-    }
-
-    fn remove_dirty_state_key(&self, state_key: &StateKey) {
-        self.dirty_keys_guard().remove(state_key);
-    }
-
-    fn clear_dirty_state_keys(&self) {
-        self.dirty_keys_guard().clear();
-    }
-
+    /// Gets the dirty entry of the key if any, or else its clean entry.
     pub(crate) fn get_entry(&self, key: &StateKey) -> Option<CacheEntry> {
+        if let Some(dirty_entry) = self.dirty_entries_guard().get(key) {
+            return Some(dirty_entry.clone());
+        }
         self.inner.get(key)
     }
 
-    pub(crate) fn get_entry_status(&self, key: &StateKey) -> Option<CacheEntryStatus> {
-        self.inner.get(key).map(|entry| entry.status.clone())
-    }
-
+    /// Inserts an entry into the dirty entries if it is dirty, or else into the clean entries.
     pub(crate) fn insert_entry(&self, key: StateKey, entry: CacheEntry) {
         if entry.is_dirty() {
-            self.insert_to_dirty_state_key_set(key.clone());
+            self.dirty_entries_guard().insert(key, entry);
+        } else {
+            self.inner.insert(key, entry);
         }
-        self.inner.insert(key, entry);
     }
 
     /// Inserts a clean entry read from the DB unless the key holds a dirty entry.
     ///
     /// Parallel STFs may read a key that another STF writes (e.g. the disputes STF reads the prior `κ` while the active set STF writes `κ'`).
-    /// A read that misses the cache must not overwrite the dirty entry written while it loaded from the DB.
-    /// Writers mark a key dirty before inserting its entry, so checking the dirty keys under their lock is enough.
+    /// Reads look up dirty entries first, so the clean entry never hides a dirty one.
+    /// The check keeps a value that is not in the DB out of the clean entries (e.g. a decoded test-only `Raw` entry added since the last commit).
     pub(crate) fn insert_clean_entry_unless_dirty(&self, key: StateKey, entry: CacheEntry) {
-        let dirty_keys = self.dirty_keys_guard();
-        if !dirty_keys.contains(&key) {
+        let dirty_entries = self.dirty_entries_guard();
+        if !dirty_entries.contains_key(&key) {
             self.inner.insert(key, entry);
         }
     }
 
     // Note: test-only
+    /// Drops all clean entries. Dirty entries stay until a commit or a rollback.
     pub(crate) fn invalidate_all(&self) {
         self.inner.invalidate_all();
     }
 
+    /// Applies a state mutation to the entry of the key and marks it dirty.
+    /// `clean_value` is the value in the DB, which the mutation starts from when the key has no dirty entry.
     pub(crate) fn with_mut_entry<T, F, E>(
         &self,
         state_key: &StateKey,
+        clean_value: T,
         state_mut: StateMut,
         f: F,
     ) -> Result<(), StateManagerError>
@@ -152,11 +140,9 @@ impl StateCache {
         F: FnOnce(&mut T) -> Result<(), E>,
         StateManagerError: From<E>,
     {
-        // Cloned data
-        let mut cache_entry = self
-            .inner
-            .get(state_key)
-            .ok_or(StateManagerError::CacheEntryNotFound)?;
+        let dirty_entry = self.dirty_entries_guard().get(state_key).cloned();
+        let mut cache_entry =
+            dirty_entry.unwrap_or_else(|| CacheEntry::new(clean_value.into_entry_type()));
 
         let entry_mut = T::from_entry_type_mut(Arc::make_mut(&mut cache_entry.value))
             .ok_or(StateManagerError::UnexpectedEntryType)?;
@@ -169,62 +155,31 @@ impl StateCache {
         if cache_entry.status != CacheEntryStatus::Dirty(StateMut::Add)
             || state_mut != StateMut::Update
         {
-            self.insert_to_dirty_state_key_set(state_key.clone());
             cache_entry.mark_dirty(state_mut)
         }
 
-        self.inner.insert(state_key.clone(), cache_entry);
-        Ok(())
-    }
-
-    pub(crate) fn mark_entry_clean_and_snapshot(
-        &self,
-        key: &StateKey,
-    ) -> Result<(), StateManagerError> {
-        let mut cache_entry = self
-            .inner
-            .get(key)
-            .ok_or(StateManagerError::CacheEntryNotFound)?;
-        cache_entry.mark_clean_and_snapshot();
-        self.remove_dirty_state_key(key);
-        self.inner.insert(key.clone(), cache_entry);
+        self.dirty_entries_guard()
+            .insert(state_key.clone(), cache_entry);
         Ok(())
     }
 
     pub(crate) fn collect_dirty(&self) -> Vec<(StateKey, CacheEntry)> {
-        let dirty_keys = self.get_dirty_state_keys();
-        dirty_keys
-            .into_iter()
-            .filter_map(|key| self.get_entry(&key).map(|entry| (key, entry)))
+        self.dirty_entries_guard()
+            .iter()
+            .map(|(key, entry)| (key.clone(), entry.clone()))
             .collect()
     }
 
-    /// Syncs up the state cache with the global state after direct state commitment from the
-    /// dirty state cache, by removing cache entries that are deleted from the global state and
-    /// marking added or updated entries as clean.
+    /// Syncs the cache with the DB after a commit of the dirty entries, and clears them.
     pub(crate) fn apply_direct_commit(&self, dirty_entries_from_cache: &[(StateKey, CacheEntry)]) {
-        for (key, entry) in dirty_entries_from_cache.iter() {
-            // Remove cache entries that are removed from the global state
-            if let CacheEntryStatus::Dirty(StateMut::Remove) = entry.status {
-                self.inner.invalidate(key);
-            } else if let Some(mut entry_mut) = self.inner.get(key) {
-                entry_mut.mark_clean_and_snapshot();
-                self.inner.insert(key.clone(), entry_mut);
-            }
-        }
-        self.inner.sync();
-        self.clear_dirty_state_keys();
+        self.apply_deferred_commit(dirty_entries_from_cache);
+        self.dirty_entries_guard().clear();
     }
 
-    /// Applies the provided dirty cache entries from a state commit artifact of staged block
-    /// marking inserted and updated entries as clean snapshots and evicting removals.
-    /// This is used when a staged block is finalized, after the cache had already
-    /// been rolled back when the block was staged.
-    pub(crate) fn apply_deferred_commit(
-        &self,
-        dirty_entries_from_staged_block: &[(StateKey, CacheEntry)],
-    ) {
-        for (key, entry) in dirty_entries_from_staged_block.iter() {
+    /// Syncs the cache with the DB after a commit of a staged block, whose dirty entries were rolled back when it was staged.
+    /// Added and updated entries become clean entries, and removed keys leave the cache.
+    pub(crate) fn apply_deferred_commit(&self, committed_entries: &[(StateKey, CacheEntry)]) {
+        for (key, entry) in committed_entries.iter() {
             match entry.status {
                 CacheEntryStatus::Dirty(StateMut::Remove) => {
                     self.inner.invalidate(key);
@@ -247,35 +202,20 @@ impl StateCache {
     /// Rolls back all dirty cache entries to their values in the DB.
     /// Entries that the DB holds no value for (e.g. entries added since the last commit) are evicted from the state cache.
     pub(crate) fn rollback_dirty_cache(&self) {
-        let dirty_keys = self.get_dirty_state_keys();
-        dirty_keys.into_iter().for_each(|key| {
-            if let Some(entry) = self.get_entry(&key) {
-                match entry.status {
-                    CacheEntryStatus::Dirty(_) => match entry.into_clean() {
-                        Some(clean_entry) => self.insert_entry(key, clean_entry),
-                        None => self.inner.invalidate(&key),
-                    },
-                    CacheEntryStatus::Clean => {
-                        tracing::warn!(
-                            "Dirty state cache key points to clean entry. StateKey={}",
-                            key.to_hex()
-                        );
-                    }
-                }
-            } else {
-                tracing::warn!(
-                    "Dirty state cache key missing from cache. StateKey={}",
-                    key.to_hex()
-                );
+        let dirty_entries = std::mem::take(&mut *self.dirty_entries_guard());
+        for (key, entry) in dirty_entries {
+            match entry.into_clean() {
+                Some(clean_entry) => self.inner.insert(key, clean_entry),
+                None => self.inner.invalidate(&key),
             }
-        });
-        self.clear_dirty_state_keys();
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::Timeslot;
     use fr_common::{Octets, STATE_KEY_SIZE};
     use mini_moka::sync::ConcurrentCacheExt;
     use std::error::Error;
@@ -378,6 +318,106 @@ mod tests {
             matches!(readded_entry.value.as_ref(), StateEntryType::Raw(octets) if octets.as_slice() == [1])
         );
         assert!(cache.get_entry(&removed_key).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn test_dirty_entry_outlives_eviction_of_clean_entries() -> Result<(), Box<dyn Error>> {
+        let capacity = 256;
+        let cache = StateCache::new(capacity);
+        let state_key = |index: u32| {
+            let mut key_arr = [0u8; STATE_KEY_SIZE];
+            key_arr[..4].copy_from_slice(&index.to_be_bytes());
+            StateKey::new(key_arr)
+        };
+        let raw_entry = |octet: u8| StateEntryType::Raw(Octets::from_vec(vec![octet]));
+        // Clean entries read from the DB fill the cache
+        for index in 0..capacity as u32 {
+            cache.get_entry(&state_key(index));
+            cache.insert_clean_entry_unless_dirty(state_key(index), CacheEntry::new(raw_entry(0)));
+        }
+        cache.inner.sync();
+        let dirty_key = state_key(u32::MAX);
+        cache.insert_entry(
+            dirty_key.clone(),
+            CacheEntry {
+                clean_snapshot: None,
+                value: Arc::new(raw_entry(1)),
+                status: CacheEntryStatus::Dirty(StateMut::Add),
+            },
+        );
+        // Clean entries read more often than the ones before them take their place
+        for index in capacity as u32..4 * capacity as u32 {
+            for _ in 0..3 {
+                cache.get_entry(&state_key(index));
+            }
+            cache.insert_clean_entry_unless_dirty(state_key(index), CacheEntry::new(raw_entry(0)));
+            cache.inner.sync();
+        }
+
+        let dirty_entry = cache.get_entry(&dirty_key).ok_or("dirty entry must stay")?;
+        assert_eq!(dirty_entry.status, CacheEntryStatus::Dirty(StateMut::Add));
+        assert!(cache
+            .collect_dirty()
+            .iter()
+            .any(|(state_key, _)| state_key == &dirty_key));
+        Ok(())
+    }
+
+    #[test]
+    fn test_with_mut_entry_starts_from_clean_value_of_uncached_key() -> Result<(), Box<dyn Error>> {
+        let cache = StateCache::new(16);
+        let key = StateKey::new([3u8; STATE_KEY_SIZE]);
+        // The clean entry read from the DB may be evicted before the mutation, so none is cached
+        cache.with_mut_entry(&key, Timeslot::new(1), StateMut::Update, |timeslot| {
+            *timeslot = Timeslot::new(2);
+            Ok::<(), StateManagerError>(())
+        })?;
+
+        let entry = cache.get_entry(&key).ok_or("dirty entry must exist")?;
+        assert_eq!(entry.status, CacheEntryStatus::Dirty(StateMut::Update));
+        assert!(
+            matches!(entry.value.as_ref(), StateEntryType::Timeslot(timeslot) if *timeslot == Timeslot::new(2))
+        );
+        assert!(
+            matches!(entry.clean_snapshot.as_deref(), Some(StateEntryType::Timeslot(timeslot)) if *timeslot == Timeslot::new(1))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_direct_commit_replaces_clean_entries_of_dirty_keys() -> Result<(), Box<dyn Error>> {
+        let cache = StateCache::new(16);
+        let raw_entry = |octet: u8| StateEntryType::Raw(Octets::from_vec(vec![octet]));
+        let updated_key = StateKey::new([4u8; STATE_KEY_SIZE]);
+        let removed_key = StateKey::new([5u8; STATE_KEY_SIZE]);
+        // Both keys hold a clean entry read from the DB and a dirty entry
+        for (key, status) in [
+            (&updated_key, StateMut::Update),
+            (&removed_key, StateMut::Remove),
+        ] {
+            cache.insert_entry(key.clone(), CacheEntry::new(raw_entry(1)));
+            cache.insert_entry(
+                key.clone(),
+                CacheEntry {
+                    clean_snapshot: Some(Arc::new(raw_entry(1))),
+                    value: Arc::new(raw_entry(2)),
+                    status: CacheEntryStatus::Dirty(status),
+                },
+            );
+        }
+
+        cache.apply_direct_commit(&cache.collect_dirty());
+
+        let updated_entry = cache
+            .get_entry(&updated_key)
+            .ok_or("updated entry must exist")?;
+        assert_eq!(updated_entry.status, CacheEntryStatus::Clean);
+        assert!(
+            matches!(updated_entry.value.as_ref(), StateEntryType::Raw(octets) if octets.as_slice() == [2])
+        );
+        assert!(cache.get_entry(&removed_key).is_none());
+        assert!(cache.collect_dirty().is_empty());
         Ok(())
     }
 }
