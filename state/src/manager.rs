@@ -563,12 +563,10 @@ impl StateManager {
 
         self.cache.insert_dirty_entry(
             state_key.clone(),
-            DirtyEntry {
-                clean_snapshot: None,
-                change: StateEntryChange::Add(Arc::new(StateEntryType::Raw(Octets::from_vec(
-                    state_val,
-                )))),
-            },
+            DirtyEntry::with_posterior_value(
+                None,
+                Arc::new(StateEntryType::Raw(Octets::from_vec(state_val))),
+            ),
         );
         Ok(())
     }
@@ -584,12 +582,10 @@ impl StateManager {
         )?;
         self.cache.insert_dirty_entry(
             state_key.clone(),
-            DirtyEntry {
-                clean_snapshot: Some(Arc::new(StateEntryType::Raw(Octets::from_vec(old_state)))),
-                change: StateEntryChange::Update(Arc::new(StateEntryType::Raw(Octets::from_vec(
-                    new_val,
-                )))),
-            },
+            DirtyEntry::with_posterior_value(
+                Some(Arc::new(StateEntryType::Raw(Octets::from_vec(old_state)))),
+                Arc::new(StateEntryType::Raw(Octets::from_vec(new_val))),
+            ),
         );
         Ok(())
     }
@@ -604,10 +600,7 @@ impl StateManager {
         )?;
         self.cache.insert_dirty_entry(
             state_key.clone(),
-            DirtyEntry {
-                clean_snapshot: Some(Arc::new(StateEntryType::Raw(Octets::from_vec(old_state)))),
-                change: StateEntryChange::Remove,
-            },
+            DirtyEntry::removed(Arc::new(StateEntryType::Raw(Octets::from_vec(old_state)))),
         );
         Ok(())
     }

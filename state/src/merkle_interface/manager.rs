@@ -204,6 +204,8 @@ impl MerkleManager {
     /// restructuring the internal in-memory structure of the Merkle trie.
     ///
     /// Depending on the kinds of the state mutations, the trie structure is updated differently.
+    ///
+    /// The change is the net change against the trie, which `StateCache` guarantees. `Add` expects a key that has no leaf, while `Update` and `Remove` expect a key that has one.
     async fn insert_state_entry_change_as_leaf_writes(
         &mut self,
         state_key: &StateKey,
