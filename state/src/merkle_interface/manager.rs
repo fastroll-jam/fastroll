@@ -1,5 +1,5 @@
 #![allow(dead_code)]
-use crate::cache::{CacheEntry, CacheEntryStatus, StateMut};
+use crate::{cache::StateEntryChange, state_utils::StateEntryType};
 use fr_codec::prelude::*;
 use fr_common::{ByteEncodable, MerkleRoot, NodeHash, StateKey, HASH_SIZE};
 use fr_crypto::{hash, Blake2b256};
@@ -15,8 +15,8 @@ use fr_state_merkle_v2::{
 };
 use std::collections::HashSet;
 
-/// A write set prepared for the later commitment to `MerkleDB` & `StateDB`
-/// and the new Merkle root produced by them, which are the artifacts of dirty state cache processing.
+/// Write set for a later commit to `MerkleDB` and `StateDB`, with the new Merkle root that it produces.
+/// Prepared from state entry changes by `prepare_dirty_cache_commit`.
 #[derive(Clone)]
 pub struct DBWriteSetWithRoot {
     pub new_merkle_root: MerkleRoot,
@@ -69,12 +69,11 @@ impl MerkleManager {
             .map(|leaf| leaf.data))
     }
 
-    /// Finds the longest Merkle path that is prefix of the given state key from the
-    /// `MerkleChangeSet` and the `MerkleDB`. This is used for determining the right position of
-    /// a leaf node to be inserted when processing dirty cache entries with `StateMut::Add` operation.
+    /// Finds the longest Merkle path that is prefix of the given state key from the `MerkleChangeSet` and the `MerkleDB`.
+    /// This is used for determining the right position of a leaf node to be inserted when processing a `StateEntryChange::Add`.
     ///
     /// We should check whether a prefix found from the DB is marked as removed in `MerkleChangeSet`,
-    /// since `StateMut::Add` operation might happen after several `StateMut::Remove` operations.
+    /// since an `Add` change might follow several `Remove` changes.
     ///
     /// Therefore, we should find the longest prefix among the following groups of merkle paths:
     /// 1. Found in the DB, not found in the ChangeSet.
@@ -131,8 +130,7 @@ impl MerkleManager {
     /// Gets a node at the given merkle path from the `MerkleChangeSet`, then falls back to
     /// `MerkleDB` search if not found.
     ///
-    /// `None` return value implies either it was removed from the `MerkleChangeSet` while processing
-    /// dirty state cache entries, or it never existed at the `MerkleDB`.
+    /// `None` return value implies either it was removed from the `MerkleChangeSet` while processing state entry changes, or it never existed at the `MerkleDB`.
     async fn get_node(
         &self,
         merkle_path: &MerklePath,
@@ -149,8 +147,7 @@ impl MerkleManager {
     /// Gets a leaf node merkle path that corresponds to the given state key from the `MerkleChangeSet`,
     /// then falls back to `MerkleDB` search if not found.
     ///
-    /// `None` return value implies either it was removed from the `MerkleChangeSet` while processing
-    /// dirty state cache entries, or it never existed at the `MerkleDB`.
+    /// `None` return value implies either it was removed from the `MerkleChangeSet` while processing state entry changes, or it never existed at the `MerkleDB`.
     async fn get_leaf_path(
         &self,
         state_key: &StateKey,
@@ -181,12 +178,12 @@ impl MerkleManager {
         Ok((Some(lcp_node), lcp_path))
     }
 
-    fn cache_entry_to_leaf_node_and_state_db_write_set(
+    fn state_entry_to_leaf_node_and_state_db_write_set(
         state_key: &StateKey,
-        cache_entry: &CacheEntry,
+        state_entry: &StateEntryType,
     ) -> Result<(LeafNode, Option<StateDBWrite>), StateMerkleError> {
         let state_key_bv = bits_encode_msb(state_key.as_slice());
-        let state_encoded = cache_entry.value.encode()?;
+        let state_encoded = state_entry.encode()?;
         if state_encoded.len() > HASH_SIZE {
             // Regular Leaf
             let state_hash = hash::<Blake2b256>(state_encoded.as_slice())?;
@@ -203,301 +200,291 @@ impl MerkleManager {
         }
     }
 
-    /// Converts the given dirty state cache entry into leaf node writes for the `MerkleChangeSet`,
+    /// Converts the change of a state entry into leaf node writes for the `MerkleChangeSet`,
     /// restructuring the internal in-memory structure of the Merkle trie.
     ///
     /// Depending on the kinds of the state mutations, the trie structure is updated differently.
-    async fn insert_dirty_cache_entry_as_leaf_writes(
+    async fn insert_state_entry_change_as_leaf_writes(
         &mut self,
         state_key: &StateKey,
-        dirty_entry: &CacheEntry,
+        state_entry_change: &StateEntryChange,
     ) -> Result<(), StateMerkleError> {
-        if let CacheEntryStatus::Dirty(state_mut) = &dirty_entry.status {
-            match state_mut {
-                StateMut::Add => {
-                    // For `Add` state mutation, we first need to get the current Merkle node with the
-                    // longest common path with the given `state_key` to determine how to update
-                    // the trie structure.
-                    let (lcp_node, lcp_path) = self.get_longest_common_path_node(state_key).await?;
-                    match lcp_node {
-                        Some(MerkleNode::Branch(_)) => {
-                            // Add case 1. New leaf is extending the single-child branch node.
-                            let (leaf, maybe_state_db_write) =
-                                Self::cache_entry_to_leaf_node_and_state_db_write_set(
-                                    state_key,
-                                    dirty_entry,
-                                )?;
+        match state_entry_change {
+            StateEntryChange::Add(value) => {
+                // For `Add` state mutation, we first need to get the current Merkle node with the
+                // longest common path with the given `state_key` to determine how to update
+                // the trie structure.
+                let (lcp_node, lcp_path) = self.get_longest_common_path_node(state_key).await?;
+                match lcp_node {
+                    Some(MerkleNode::Branch(_)) => {
+                        // Add case 1. New leaf is extending the single-child branch node.
+                        let (leaf, maybe_state_db_write) =
+                            Self::state_entry_to_leaf_node_and_state_db_write_set(
+                                state_key, value,
+                            )?;
 
-                            // Extend 1 bit to the lcp path to get the leaf path
-                            let leaf_path = MerklePath(
-                                bits_encode_msb(state_key.as_slice())[..lcp_path.0.len() + 1]
-                                    .to_bitvec(),
-                            );
+                        // Extend 1 bit to the lcp path to get the leaf path
+                        let leaf_path = MerklePath(
+                            bits_encode_msb(state_key.as_slice())[..lcp_path.0.len() + 1]
+                                .to_bitvec(),
+                        );
 
-                            self.merkle_change_set.extend_affected_paths(&leaf_path);
+                        self.merkle_change_set.extend_affected_paths(&leaf_path);
 
-                            // Adds 1 merkle node entry to the MerkleChangeSet
-                            self.merkle_change_set
-                                .insert_node(leaf_path.clone(), Some(MerkleNode::Leaf(leaf)));
+                        // Adds 1 merkle node entry to the MerkleChangeSet
+                        self.merkle_change_set
+                            .insert_node(leaf_path.clone(), Some(MerkleNode::Leaf(leaf)));
 
-                            // Insert the added leaf path to the MerkleChangeSet
-                            self.merkle_change_set
-                                .insert_leaf_path(state_key.clone(), Some(leaf_path));
+                        // Insert the added leaf path to the MerkleChangeSet
+                        self.merkle_change_set
+                            .insert_leaf_path(state_key.clone(), Some(leaf_path));
 
-                            if let Some(state_db_write) = maybe_state_db_write {
-                                self.merkle_change_set.insert_state_db_write(state_db_write);
-                            }
+                        if let Some(state_db_write) = maybe_state_db_write {
+                            self.merkle_change_set.insert_state_db_write(state_db_write);
                         }
-                        Some(MerkleNode::Leaf(sibling_candidate)) => {
-                            // Add case 2. New leaf is extending the leaf node,
-                            // which will be its sibling after the processing.
-                            let (leaf, maybe_state_db_write) =
-                                Self::cache_entry_to_leaf_node_and_state_db_write_set(
-                                    state_key,
-                                    dirty_entry,
-                                )?;
+                    }
+                    Some(MerkleNode::Leaf(sibling_candidate)) => {
+                        // Add case 2. New leaf is extending the leaf node,
+                        // which will be its sibling after the processing.
+                        let (leaf, maybe_state_db_write) =
+                            Self::state_entry_to_leaf_node_and_state_db_write_set(
+                                state_key, value,
+                            )?;
 
-                            // Compare state keys of the new leaf node and its sibling candidate
-                            // to determine the final merkle path of those two leaves after processing.
-                            let sibling_state_key_bv = sibling_candidate.state_key_bv.clone();
-                            let new_leaf_state_key_bv = bits_encode_msb(state_key.as_slice());
-                            let (sibling_path, new_leaf_path) = derive_final_leaf_paths(
-                                sibling_state_key_bv.clone(),
-                                new_leaf_state_key_bv,
-                            );
-                            self.merkle_change_set.extend_affected_paths(&new_leaf_path);
+                        // Compare state keys of the new leaf node and its sibling candidate
+                        // to determine the final merkle path of those two leaves after processing.
+                        let sibling_state_key_bv = sibling_candidate.state_key_bv.clone();
+                        let new_leaf_state_key_bv = bits_encode_msb(state_key.as_slice());
+                        let (sibling_path, new_leaf_path) = derive_final_leaf_paths(
+                            sibling_state_key_bv.clone(),
+                            new_leaf_state_key_bv,
+                        );
+                        self.merkle_change_set.extend_affected_paths(&new_leaf_path);
+                        self.merkle_change_set
+                            .insert_to_affected_paths(sibling_path.clone());
+
+                        // Adds 2 merkle node entries to the MerkleChangeSet
+                        let new_leaf_node = MerkleNode::Leaf(leaf.clone());
+                        let new_leaf_node_hash = new_leaf_node.hash()?;
+                        self.merkle_change_set
+                            .insert_node(new_leaf_path.clone(), Some(new_leaf_node));
+                        let sibling_node = MerkleNode::Leaf(sibling_candidate.clone());
+                        let sibling_node_hash = sibling_node.hash()?;
+                        self.merkle_change_set
+                            .insert_node(sibling_path.clone(), Some(sibling_node));
+
+                        // Add all new branch node entries to the MerkleChangeSet, from the parent
+                        // node of the new leaf and its sibling all the way up to the `lcp_node`.
+
+                        // Initialize
+                        let mut branch_path = new_leaf_path.clone();
+                        let new_leaf_side =
+                            branch_path
+                                .0
+                                .pop()
+                                .ok_or(StateMerkleError::InvalidBranchStructure(hex::encode(
+                                    branch_path.as_db_key(),
+                                )))?;
+
+                        let (mut left_hash, mut right_hash) = if new_leaf_side {
+                            (sibling_node_hash, new_leaf_node_hash)
+                        } else {
+                            (new_leaf_node_hash, sibling_node_hash)
+                        };
+
+                        while branch_path.0.len() >= lcp_path.0.len() {
+                            let branch_node =
+                                MerkleNode::Branch(BranchNode::new(&left_hash, &right_hash)?);
+                            let branch_node_hash = branch_node.hash()?;
                             self.merkle_change_set
-                                .insert_to_affected_paths(sibling_path.clone());
+                                .insert_node(branch_path.clone(), Some(branch_node));
 
-                            // Adds 2 merkle node entries to the MerkleChangeSet
-                            let new_leaf_node = MerkleNode::Leaf(leaf.clone());
-                            let new_leaf_node_hash = new_leaf_node.hash()?;
-                            self.merkle_change_set
-                                .insert_node(new_leaf_path.clone(), Some(new_leaf_node));
-                            let sibling_node = MerkleNode::Leaf(sibling_candidate.clone());
-                            let sibling_node_hash = sibling_node.hash()?;
-                            self.merkle_change_set
-                                .insert_node(sibling_path.clone(), Some(sibling_node));
+                            if branch_path.0.is_empty() {
+                                break;
+                            }
 
-                            // Add all new branch node entries to the MerkleChangeSet, from the parent
-                            // node of the new leaf and its sibling all the way up to the `lcp_node`.
-
-                            // Initialize
-                            let mut branch_path = new_leaf_path.clone();
-                            let new_leaf_side = branch_path.0.pop().ok_or(
+                            // Update branch_path, left_hash and right_hash for the next loop
+                            let branch_sibling_path = branch_path.sibling().ok_or(
                                 StateMerkleError::InvalidBranchStructure(hex::encode(
                                     branch_path.as_db_key(),
                                 )),
                             )?;
 
-                            let (mut left_hash, mut right_hash) = if new_leaf_side {
-                                (sibling_node_hash, new_leaf_node_hash)
+                            // Check if a node exists at the branch's sibling position, either in
+                            // the MerkleChangeSet or the MerkleDB
+                            let sibling_hash = self
+                                .get_node(&branch_sibling_path)
+                                .await?
+                                .map(|node| node.hash())
+                                .transpose()?
+                                .unwrap_or_default();
+
+                            let branch_side = branch_path.0.pop().ok_or(
+                                StateMerkleError::InvalidBranchStructure(hex::encode(
+                                    branch_path.as_db_key(),
+                                )),
+                            )?;
+
+                            (left_hash, right_hash) = if branch_side {
+                                (sibling_hash, branch_node_hash)
                             } else {
-                                (new_leaf_node_hash, sibling_node_hash)
+                                (branch_node_hash, sibling_hash)
                             };
+                        }
 
-                            while branch_path.0.len() >= lcp_path.0.len() {
-                                let branch_node =
-                                    MerkleNode::Branch(BranchNode::new(&left_hash, &right_hash)?);
-                                let branch_node_hash = branch_node.hash()?;
-                                self.merkle_change_set
-                                    .insert_node(branch_path.clone(), Some(branch_node));
+                        // Insert the added leaf paths to the MerkleChangeSet
+                        // The original LCP node (sibling candidate) leaf path will simply be updated
+                        self.merkle_change_set
+                            .insert_leaf_path(state_key.clone(), Some(new_leaf_path));
+                        self.merkle_change_set.insert_leaf_path(
+                            StateKey::from_slice(bits_decode_msb(sibling_state_key_bv).as_slice())?,
+                            Some(sibling_path),
+                        );
 
-                                if branch_path.0.is_empty() {
+                        if let Some(state_db_write) = maybe_state_db_write {
+                            self.merkle_change_set.insert_state_db_write(state_db_write);
+                        }
+                    }
+                    None => {
+                        // Add case 3. Insert the first node to the trie.
+                        let (leaf, maybe_state_db_write) =
+                            Self::state_entry_to_leaf_node_and_state_db_write_set(
+                                state_key, value,
+                            )?;
+
+                        let leaf_path = MerklePath::root(); // Insert to the root position
+                        self.merkle_change_set.extend_affected_paths(&leaf_path);
+                        self.merkle_change_set
+                            .insert_node(leaf_path.clone(), Some(MerkleNode::Leaf(leaf)));
+                        self.merkle_change_set
+                            .insert_leaf_path(state_key.clone(), Some(leaf_path));
+                        if let Some(state_db_write) = maybe_state_db_write {
+                            self.merkle_change_set.insert_state_db_write(state_db_write);
+                        }
+                    }
+                }
+            }
+            StateEntryChange::Update(value) => {
+                let leaf_path = self.get_leaf_path(state_key).await?.ok_or(
+                    StateMerkleError::MerklePathUnknownForStateKey(format!("{state_key}")),
+                )?;
+                let (leaf, maybe_state_db_write) =
+                    Self::state_entry_to_leaf_node_and_state_db_write_set(state_key, value)?;
+                // `StateEntryChange::Update` case updates 1 merkle node entry
+                self.merkle_change_set.extend_affected_paths(&leaf_path);
+                self.merkle_change_set
+                    .insert_node(leaf_path, Some(MerkleNode::Leaf(leaf)));
+                // Note: the leaf path doesn't change.
+                // No need to insert to `MerkleChangeSet.leaf_paths`
+
+                if let Some(state_db_write) = maybe_state_db_write {
+                    self.merkle_change_set.insert_state_db_write(state_db_write);
+                }
+            }
+            StateEntryChange::Remove => {
+                let leaf_path = self.get_leaf_path(state_key).await?.ok_or(
+                    StateMerkleError::MerklePathUnknownForStateKey(format!("{state_key}")),
+                )?;
+                // Find sibling of the leaf node to be removed
+                // Sibling of a leaf node always exists unless the leaf node is the only node in the trie
+                let sibling_path = leaf_path
+                    .sibling()
+                    .ok_or(StateMerkleError::MerkleTrieNotInitialized)?;
+                let sibling = self
+                    .get_node(&sibling_path)
+                    .await?
+                    .ok_or(StateMerkleError::MerkleTrieNotInitialized)?;
+
+                match sibling {
+                    MerkleNode::Branch(_) => {
+                        // Remove case 1. Sibling of the removing leaf is branch.
+                        // Simply mark the leaf node as removed in the `MerkleChangeSet`.
+                        self.merkle_change_set.extend_affected_paths(&leaf_path);
+                        self.merkle_change_set.insert_node(leaf_path, None);
+
+                        // Mark the (state key -> leaf path) pair as removed in the `MerkleChangeSet`
+                        self.merkle_change_set
+                            .insert_leaf_path(state_key.clone(), None);
+                    }
+                    MerkleNode::Leaf(leaf) => {
+                        // Remove case 2. Sibling of the removing leaf is leaf.
+                        // Iteratively find the final merkle path of the leaf sibling after the removal.
+
+                        let mut post_sibling_path = sibling_path.clone();
+                        post_sibling_path.0.pop();
+
+                        let mut collapsed_branch_paths = vec![];
+
+                        // Iterate to find the sibling's final path, collapsing single-child branches
+                        // along the way. The iteration stops when we reach the root or a branch
+                        // with two children.
+                        while !post_sibling_path.0.is_empty() {
+                            let parent_path_slice =
+                                &post_sibling_path.0[..post_sibling_path.0.len() - 1];
+                            let post_sibling_parent_path =
+                                MerklePath(parent_path_slice.to_bitvec());
+
+                            // If the parent branch node has a single child, promote once again
+                            if let Some(MerkleNode::Branch(_)) =
+                                self.get_node(&post_sibling_parent_path).await?
+                            {
+                                // Check whether the parent branch node has a single child or not.
+                                // Since the contents of the parent branch node might not be
+                                // updated yet, we should get children nodes from `MerkleManager`
+                                // rather than simply checking the parent branch node's data.
+                                let mut left = post_sibling_parent_path.clone();
+                                left.0.push(false);
+                                let mut right = post_sibling_parent_path.clone();
+                                right.0.push(true);
+
+                                let parent_branch_has_single_child =
+                                    self.get_node(&left).await?.is_none()
+                                        ^ self.get_node(&right).await?.is_none();
+
+                                if parent_branch_has_single_child {
+                                    // The parent is also a single-child branch, so it gets collapsed
+                                    collapsed_branch_paths.push(post_sibling_path.clone());
+                                    post_sibling_path.0.pop();
+                                } else {
+                                    // The parent has other children; promotion stops here
                                     break;
                                 }
-
-                                // Update branch_path, left_hash and right_hash for the next loop
-                                let branch_sibling_path = branch_path.sibling().ok_or(
-                                    StateMerkleError::InvalidBranchStructure(hex::encode(
-                                        branch_path.as_db_key(),
-                                    )),
-                                )?;
-
-                                // Check if a node exists at the branch's sibling position, either in
-                                // the MerkleChangeSet or the MerkleDB
-                                let sibling_hash = self
-                                    .get_node(&branch_sibling_path)
-                                    .await?
-                                    .map(|node| node.hash())
-                                    .transpose()?
-                                    .unwrap_or_default();
-
-                                let branch_side = branch_path.0.pop().ok_or(
-                                    StateMerkleError::InvalidBranchStructure(hex::encode(
-                                        branch_path.as_db_key(),
-                                    )),
-                                )?;
-
-                                (left_hash, right_hash) = if branch_side {
-                                    (sibling_hash, branch_node_hash)
-                                } else {
-                                    (branch_node_hash, sibling_hash)
-                                };
-                            }
-
-                            // Insert the added leaf paths to the MerkleChangeSet
-                            // The original LCP node (sibling candidate) leaf path will simply be updated
-                            self.merkle_change_set
-                                .insert_leaf_path(state_key.clone(), Some(new_leaf_path));
-                            self.merkle_change_set.insert_leaf_path(
-                                StateKey::from_slice(
-                                    bits_decode_msb(sibling_state_key_bv).as_slice(),
-                                )?,
-                                Some(sibling_path),
-                            );
-
-                            if let Some(state_db_write) = maybe_state_db_write {
-                                self.merkle_change_set.insert_state_db_write(state_db_write);
+                            } else {
+                                // The parent is not a branch or doesn't exist; stop promotion
+                                // This should not happen in regular cases
+                                return Err(StateMerkleError::InvalidBranchStructure(hex::encode(
+                                    post_sibling_parent_path.as_db_key(),
+                                )));
                             }
                         }
-                        None => {
-                            // Add case 3. Insert the first node to the trie.
-                            let (leaf, maybe_state_db_write) =
-                                Self::cache_entry_to_leaf_node_and_state_db_write_set(
-                                    state_key,
-                                    dirty_entry,
-                                )?;
 
-                            let leaf_path = MerklePath::root(); // Insert to the root position
-                            self.merkle_change_set.extend_affected_paths(&leaf_path);
-                            self.merkle_change_set
-                                .insert_node(leaf_path.clone(), Some(MerkleNode::Leaf(leaf)));
-                            self.merkle_change_set
-                                .insert_leaf_path(state_key.clone(), Some(leaf_path));
-                            if let Some(state_db_write) = maybe_state_db_write {
-                                self.merkle_change_set.insert_state_db_write(state_db_write);
-                            }
+                        // Mark the original leaf for removal
+                        self.merkle_change_set.extend_affected_paths(&leaf_path);
+                        self.merkle_change_set.insert_node(leaf_path, None);
+                        // Mark the removed node's (state key -> leaf path) pair as removed in the `MerkleChangeSet`
+                        self.merkle_change_set
+                            .insert_leaf_path(state_key.clone(), None);
+
+                        // Mark the sibling at its original path for removal
+                        self.merkle_change_set
+                            .insert_to_affected_paths(sibling_path.clone());
+                        self.merkle_change_set.insert_node(sibling_path, None);
+                        // Update the sibling's (state key -> leaf path) pair in the `MerkleChangeSet`
+                        let sibling_state_key_bv = leaf.state_key_bv.clone();
+                        self.merkle_change_set.insert_leaf_path(
+                            StateKey::from_slice(bits_decode_msb(sibling_state_key_bv).as_slice())?,
+                            Some(post_sibling_path.clone()),
+                        );
+
+                        // Mark all the collapsed intermediate branches for removal
+                        for path in collapsed_branch_paths {
+                            self.merkle_change_set.insert_node(path, None);
                         }
-                    }
-                }
-                StateMut::Update => {
-                    let leaf_path = self.get_leaf_path(state_key).await?.ok_or(
-                        StateMerkleError::MerklePathUnknownForStateKey(format!("{state_key}")),
-                    )?;
-                    let (leaf, maybe_state_db_write) =
-                        Self::cache_entry_to_leaf_node_and_state_db_write_set(
-                            state_key,
-                            dirty_entry,
-                        )?;
-                    // `StateMut::Update` case updates 1 merkle node entry
-                    self.merkle_change_set.extend_affected_paths(&leaf_path);
-                    self.merkle_change_set
-                        .insert_node(leaf_path, Some(MerkleNode::Leaf(leaf)));
-                    // Note: the leaf path doesn't change.
-                    // No need to insert to `MerkleChangeSet.leaf_paths`
 
-                    if let Some(state_db_write) = maybe_state_db_write {
-                        self.merkle_change_set.insert_state_db_write(state_db_write);
-                    }
-                }
-                StateMut::Remove => {
-                    let leaf_path = self.get_leaf_path(state_key).await?.ok_or(
-                        StateMerkleError::MerklePathUnknownForStateKey(format!("{state_key}")),
-                    )?;
-                    // Find sibling of the leaf node to be removed
-                    // Sibling of a leaf node always exists unless the leaf node is the only node in the trie
-                    let sibling_path = leaf_path
-                        .sibling()
-                        .ok_or(StateMerkleError::MerkleTrieNotInitialized)?;
-                    let sibling = self
-                        .get_node(&sibling_path)
-                        .await?
-                        .ok_or(StateMerkleError::MerkleTrieNotInitialized)?;
-
-                    match sibling {
-                        MerkleNode::Branch(_) => {
-                            // Remove case 1. Sibling of the removing leaf is branch.
-                            // Simply mark the leaf node as removed in the StateCache.
-                            self.merkle_change_set.extend_affected_paths(&leaf_path);
-                            self.merkle_change_set.insert_node(leaf_path, None);
-
-                            // Mark the (state key -> leaf path) pair as removed in the StateCache
-                            self.merkle_change_set
-                                .insert_leaf_path(state_key.clone(), None);
-                        }
-                        MerkleNode::Leaf(leaf) => {
-                            // Remove case 2. Sibling of the removing leaf is leaf.
-                            // Iteratively find the final merkle path of the leaf sibling after the removal.
-
-                            let mut post_sibling_path = sibling_path.clone();
-                            post_sibling_path.0.pop();
-
-                            let mut collapsed_branch_paths = vec![];
-
-                            // Iterate to find the sibling's final path, collapsing single-child branches
-                            // along the way. The iteration stops when we reach the root or a branch
-                            // with two children.
-                            while !post_sibling_path.0.is_empty() {
-                                let parent_path_slice =
-                                    &post_sibling_path.0[..post_sibling_path.0.len() - 1];
-                                let post_sibling_parent_path =
-                                    MerklePath(parent_path_slice.to_bitvec());
-
-                                // If the parent branch node has a single child, promote once again
-                                if let Some(MerkleNode::Branch(_)) =
-                                    self.get_node(&post_sibling_parent_path).await?
-                                {
-                                    // Check whether the parent branch node has a single child or not.
-                                    // Since the contents of the parent branch node might not be
-                                    // updated yet, we should get children nodes from `MerkleManager`
-                                    // rather than simply checking the parent branch node's data.
-                                    let mut left = post_sibling_parent_path.clone();
-                                    left.0.push(false);
-                                    let mut right = post_sibling_parent_path.clone();
-                                    right.0.push(true);
-
-                                    let parent_branch_has_single_child =
-                                        self.get_node(&left).await?.is_none()
-                                            ^ self.get_node(&right).await?.is_none();
-
-                                    if parent_branch_has_single_child {
-                                        // The parent is also a single-child branch, so it gets collapsed
-                                        collapsed_branch_paths.push(post_sibling_path.clone());
-                                        post_sibling_path.0.pop();
-                                    } else {
-                                        // The parent has other children; promotion stops here
-                                        break;
-                                    }
-                                } else {
-                                    // The parent is not a branch or doesn't exist; stop promotion
-                                    // This should not happen in regular cases
-                                    return Err(StateMerkleError::InvalidBranchStructure(
-                                        hex::encode(post_sibling_parent_path.as_db_key()),
-                                    ));
-                                }
-                            }
-
-                            // Mark the original leaf for removal
-                            self.merkle_change_set.extend_affected_paths(&leaf_path);
-                            self.merkle_change_set.insert_node(leaf_path, None);
-                            // Mark the removed node's (state key -> leaf path) pair as removed in the StateCache
-                            self.merkle_change_set
-                                .insert_leaf_path(state_key.clone(), None);
-
-                            // Mark the sibling at its original path for removal
-                            self.merkle_change_set
-                                .insert_to_affected_paths(sibling_path.clone());
-                            self.merkle_change_set.insert_node(sibling_path, None);
-                            // Update the sibling's (state key -> leaf path) pair in the StateCache
-                            let sibling_state_key_bv = leaf.state_key_bv.clone();
-                            self.merkle_change_set.insert_leaf_path(
-                                StateKey::from_slice(
-                                    bits_decode_msb(sibling_state_key_bv).as_slice(),
-                                )?,
-                                Some(post_sibling_path.clone()),
-                            );
-
-                            // Mark all the collapsed intermediate branches for removal
-                            for path in collapsed_branch_paths {
-                                self.merkle_change_set.insert_node(path, None);
-                            }
-
-                            // Insert the sibling leaf with its final merkle path
-                            self.merkle_change_set
-                                .insert_node(post_sibling_path, Some(MerkleNode::Leaf(leaf)));
-                            return Ok(());
-                        }
+                        // Insert the sibling leaf with its final merkle path
+                        self.merkle_change_set
+                            .insert_node(post_sibling_path, Some(MerkleNode::Leaf(leaf)));
+                        return Ok(());
                     }
                 }
             }
@@ -505,12 +492,12 @@ impl MerkleManager {
         Ok(())
     }
 
-    async fn insert_dirty_cache_entries_as_leaf_writes(
+    async fn insert_state_entry_changes_as_leaf_writes(
         &mut self,
-        dirty_entries: &[(StateKey, CacheEntry)],
+        state_entry_changes: &[(StateKey, StateEntryChange)],
     ) -> Result<(), StateMerkleError> {
-        for (state_key, entry) in dirty_entries {
-            self.insert_dirty_cache_entry_as_leaf_writes(state_key, entry)
+        for (state_key, state_entry_change) in state_entry_changes {
+            self.insert_state_entry_change_as_leaf_writes(state_key, state_entry_change)
                 .await?;
         }
         Ok(())
@@ -551,8 +538,7 @@ impl MerkleManager {
             // at the `MerkleChangeSet`.
             if let Some(affected_node) = self.get_node(&affected_path).await? {
                 if let MerkleNode::Branch(mut affected_branch) = affected_node {
-                    // If any of its children is mutated and found in the `StateCache`, update
-                    // the child node hash value and then push to the DB write set.
+                    // If any of its children is mutated and found in the `MerkleChangeSet`, update the child node hash value and then push to the DB write set.
                     let left_child_path = affected_path.clone().left_child().ok_or(
                         StateMerkleError::InvalidBranchStructure(hex::encode(
                             affected_path.as_db_key(),
@@ -628,7 +614,7 @@ impl MerkleManager {
     /// Unlike `StateDB` write set which directly stores the write entries into the write set,
     /// write set for `MerkleDB` is first staged at `MerkleChangeSet.leaf_paths` and then converted
     /// in this method call, since that staged mapping context is used during the
-    /// `insert_dirty_cache_entry_as_leaf_writes` method call for reorganizing the Merkle trie.
+    /// `insert_state_entry_change_as_leaf_writes` method call for reorganizing the Merkle trie.
     fn prepare_merkle_db_leaf_paths_writes(&mut self) {
         let leaf_paths_to_write = std::mem::take(&mut self.merkle_change_set.leaf_paths);
 
@@ -686,18 +672,17 @@ impl MerkleManager {
             .await
     }
 
-    /// Processes the provided dirty state cache entries into `DBWriteSetWithRoot` ready for later
-    /// commitment to DBs.
+    /// Processes the provided state entry changes into `DBWriteSetWithRoot` ready for later commitment to DBs.
     pub async fn prepare_dirty_cache_commit(
         &mut self,
-        dirty_entries: &[(StateKey, CacheEntry)],
+        state_entry_changes: &[(StateKey, StateEntryChange)],
     ) -> Result<Option<DBWriteSetWithRoot>, StateMerkleError> {
-        if dirty_entries.is_empty() {
+        if state_entry_changes.is_empty() {
             return Ok(None);
         }
 
         // Update nodes in `MerkleChangeSet`
-        self.insert_dirty_cache_entries_as_leaf_writes(dirty_entries)
+        self.insert_state_entry_changes_as_leaf_writes(state_entry_changes)
             .await?;
         let Some(new_merkle_root) = self.prepare_merkle_db_writes().await? else {
             // Clear the MerkleStateChange
@@ -756,17 +741,16 @@ impl MerkleManager {
         Ok(())
     }
 
-    /// Processes the provided dirty state cache entries to change internal structure of the
+    /// Processes the provided state entry changes to change internal structure of the
     /// state merkle trie and commits the changes into the `MerkleDB`.
     /// Then, returns write set for the `StateDB`.
     ///
-    /// Used for immediately committing dirty state cache into the DB (and finalizing the block),
-    /// skipping the staging phase.
+    /// Used for committing the state entry changes of a block into the DBs at once, skipping the staging phase.
     pub async fn commit_dirty_state_cache_to_merkle_db_and_produce_state_db_write_set(
         &mut self,
-        dirty_entries: &[(StateKey, CacheEntry)],
+        state_entry_changes: &[(StateKey, StateEntryChange)],
     ) -> Result<Vec<StateDBWrite>, StateMerkleError> {
-        let Some(prepared) = self.prepare_dirty_cache_commit(dirty_entries).await? else {
+        let Some(prepared) = self.prepare_dirty_cache_commit(state_entry_changes).await? else {
             // Merkle trie unchanged
             return Ok(vec![]);
         };
@@ -839,13 +823,31 @@ mod tests {
 
     mod merkle_commit_tests {
         use super::*;
-        use crate::{state_utils::StateEntryType, types::*};
+        use crate::types::*;
         use fr_state_merkle_v2::test_utils::{
             create_dummy_regular_leaf, create_dummy_single_child_branch,
             create_state_key_from_path_prefix,
         };
+        use std::sync::Arc;
 
-        async fn setup_add_with_lcp_branch() -> (MerkleDB, StateKey, CacheEntry) {
+        /// Builds the leaf node that a change with a small posterior value writes for the state key, with the value embedded.
+        fn expected_embedded_leaf(
+            state_key: &StateKey,
+            state_entry_change: &StateEntryChange,
+        ) -> LeafNode {
+            LeafNode::new(
+                bits_encode_msb(state_key.as_slice()),
+                LeafNodeData::Embedded(
+                    state_entry_change
+                        .posterior_value()
+                        .expect("an added or updated entry has a posterior value")
+                        .encode()
+                        .expect("the posterior value encodes"),
+                ),
+            )
+        }
+
+        async fn setup_add_with_lcp_branch() -> (MerkleDB, StateKey, StateEntryChange) {
             let _temp_dir = tempdir().unwrap();
             let db_path = _temp_dir.path().join("test_merkle_db");
             let merkle_db = open_merkle_db(db_path);
@@ -884,28 +886,25 @@ mod tests {
             merkle_db.insert_node(&path_101, dummy_leaf).await.unwrap();
 
             let state_key = create_state_key_from_path_prefix(merkle_path![1, 1, 0, 1, 1]);
-            let mut dirty_cache_entry =
-                CacheEntry::new(StateEntryType::Timeslot(Timeslot::default()));
-            dirty_cache_entry.status = CacheEntryStatus::Dirty(StateMut::Add);
+            let state_entry_change =
+                StateEntryChange::Add(Arc::new(StateEntryType::Timeslot(Timeslot::default())));
 
-            (merkle_db, state_key, dirty_cache_entry)
+            (merkle_db, state_key, state_entry_change)
         }
 
         #[tokio::test]
         async fn test_add_with_lcp_branch_change_set() {
-            let (merkle_db, state_key, dirty_cache_entry) = setup_add_with_lcp_branch().await;
+            let (merkle_db, state_key, state_entry_change) = setup_add_with_lcp_branch().await;
             let mut merkle_manager = MerkleManager::new(merkle_db);
 
             merkle_manager
-                .insert_dirty_cache_entry_as_leaf_writes(&state_key, &dirty_cache_entry)
+                .insert_state_entry_change_as_leaf_writes(&state_key, &state_entry_change)
                 .await
                 .unwrap();
 
             let expected_added_leaf_merkle_path = merkle_path![1, 1];
-            let expected_added_leaf_node = MerkleNode::Leaf(LeafNode::new(
-                bits_encode_msb(state_key.as_slice()),
-                LeafNodeData::Embedded(dirty_cache_entry.value.encode().unwrap()),
-            ));
+            let expected_added_leaf_node =
+                MerkleNode::Leaf(expected_embedded_leaf(&state_key, &state_entry_change));
 
             // Check `MerkleChangeSet.nodes`
             let entry = merkle_manager
@@ -933,13 +932,13 @@ mod tests {
 
         #[tokio::test]
         async fn test_add_with_lcp_branch_db_commit() {
-            let (merkle_db, state_key, dirty_cache_entry) = setup_add_with_lcp_branch().await;
+            let (merkle_db, state_key, state_entry_change) = setup_add_with_lcp_branch().await;
             let mut merkle_manager = MerkleManager::new(merkle_db);
-            let dirty_cache_entries = [(state_key.clone(), dirty_cache_entry.clone())];
+            let state_entry_changes = [(state_key.clone(), state_entry_change.clone())];
 
             let state_db_writes = merkle_manager
                 .commit_dirty_state_cache_to_merkle_db_and_produce_state_db_write_set(
-                    &dirty_cache_entries,
+                    &state_entry_changes,
                 )
                 .await
                 .unwrap();
@@ -950,14 +949,11 @@ mod tests {
             let added_leaf = merkle_manager.merkle_db.get_leaf(&state_key).await.unwrap();
             assert_eq!(
                 added_leaf,
-                Some(LeafNode::new(
-                    bits_encode_msb(state_key.as_slice()),
-                    LeafNodeData::Embedded(dirty_cache_entry.value.encode().unwrap()),
-                ))
+                Some(expected_embedded_leaf(&state_key, &state_entry_change))
             );
         }
 
-        async fn setup_add_with_lcp_leaf() -> (MerkleDB, StateKey, CacheEntry) {
+        async fn setup_add_with_lcp_leaf() -> (MerkleDB, StateKey, StateEntryChange) {
             let _temp_dir = tempdir().unwrap();
             let db_path = _temp_dir.path().join("test_merkle_db");
             let merkle_db = open_merkle_db(db_path);
@@ -998,29 +994,26 @@ mod tests {
             // Added state key: 1100_0110_1000_0...0 (248 bits)
             let state_key =
                 create_state_key_from_path_prefix(merkle_path![1, 1, 0, 0, 0, 1, 1, 0, 1, 0, 0, 0]);
-            let mut dirty_cache_entry =
-                CacheEntry::new(StateEntryType::Timeslot(Timeslot::default()));
-            dirty_cache_entry.status = CacheEntryStatus::Dirty(StateMut::Add);
+            let state_entry_change =
+                StateEntryChange::Add(Arc::new(StateEntryType::Timeslot(Timeslot::default())));
 
-            (merkle_db, state_key, dirty_cache_entry)
+            (merkle_db, state_key, state_entry_change)
         }
 
         #[tokio::test]
         async fn test_add_with_lcp_leaf_change_set() {
-            let (merkle_db, state_key, dirty_cache_entry) = setup_add_with_lcp_leaf().await;
+            let (merkle_db, state_key, state_entry_change) = setup_add_with_lcp_leaf().await;
             let mut merkle_manager = MerkleManager::new(merkle_db);
 
             merkle_manager
-                .insert_dirty_cache_entry_as_leaf_writes(&state_key, &dirty_cache_entry)
+                .insert_state_entry_change_as_leaf_writes(&state_key, &state_entry_change)
                 .await
                 .unwrap();
 
             // Added leaf merkle path should be: 11_0001
             let expected_added_leaf_merkle_path = merkle_path![1, 1, 0, 0, 0, 1];
-            let expected_added_leaf_node = MerkleNode::Leaf(LeafNode::new(
-                bits_encode_msb(state_key.as_slice()),
-                LeafNodeData::Embedded(dirty_cache_entry.value.encode().unwrap()),
-            ));
+            let expected_added_leaf_node =
+                MerkleNode::Leaf(expected_embedded_leaf(&state_key, &state_entry_change));
 
             // LCP node path should be updated to: 11_0000
             let expected_lcp_node_final_merkle_path = merkle_path![1, 1, 0, 0, 0, 0];
@@ -1095,13 +1088,13 @@ mod tests {
 
         #[tokio::test]
         async fn test_add_with_lcp_leaf_db_commit() {
-            let (merkle_db, state_key, dirty_cache_entry) = setup_add_with_lcp_leaf().await;
+            let (merkle_db, state_key, state_entry_change) = setup_add_with_lcp_leaf().await;
             let mut merkle_manager = MerkleManager::new(merkle_db);
-            let dirty_cache_entries = [(state_key.clone(), dirty_cache_entry.clone())];
+            let state_entry_changes = [(state_key.clone(), state_entry_change.clone())];
 
             let state_db_writes = merkle_manager
                 .commit_dirty_state_cache_to_merkle_db_and_produce_state_db_write_set(
-                    &dirty_cache_entries,
+                    &state_entry_changes,
                 )
                 .await
                 .unwrap();
@@ -1112,10 +1105,7 @@ mod tests {
             let added_leaf = merkle_manager.merkle_db.get_leaf(&state_key).await.unwrap();
             assert_eq!(
                 added_leaf,
-                Some(LeafNode::new(
-                    bits_encode_msb(state_key.as_slice()),
-                    LeafNodeData::Embedded(dirty_cache_entry.value.encode().unwrap()),
-                ))
+                Some(expected_embedded_leaf(&state_key, &state_entry_change))
             );
 
             // Check updated LCP node
@@ -1158,7 +1148,7 @@ mod tests {
                 .is_some());
         }
 
-        async fn setup_update() -> (MerkleDB, StateKey, CacheEntry) {
+        async fn setup_update() -> (MerkleDB, StateKey, StateEntryChange) {
             let _temp_dir = tempdir().unwrap();
             let db_path = _temp_dir.path().join("test_merkle_db");
             let merkle_db = open_merkle_db(db_path);
@@ -1194,20 +1184,19 @@ mod tests {
                 .await
                 .unwrap();
 
-            let mut dirty_cache_entry =
-                CacheEntry::new(StateEntryType::Timeslot(Timeslot::default()));
-            dirty_cache_entry.status = CacheEntryStatus::Dirty(StateMut::Update);
+            let state_entry_change =
+                StateEntryChange::Update(Arc::new(StateEntryType::Timeslot(Timeslot::default())));
 
-            (merkle_db, state_key, dirty_cache_entry)
+            (merkle_db, state_key, state_entry_change)
         }
 
         #[tokio::test]
         async fn test_update_change_set() {
-            let (merkle_db, state_key, dirty_cache_entry) = setup_update().await;
+            let (merkle_db, state_key, state_entry_change) = setup_update().await;
             let mut merkle_manager = MerkleManager::new(merkle_db);
 
             merkle_manager
-                .insert_dirty_cache_entry_as_leaf_writes(&state_key, &dirty_cache_entry)
+                .insert_state_entry_change_as_leaf_writes(&state_key, &state_entry_change)
                 .await
                 .unwrap();
 
@@ -1219,10 +1208,8 @@ mod tests {
                 .merkle_change_set
                 .get_node(&updated_leaf_merkle_path)
                 .unwrap();
-            let expected_updated_leaf_node = MerkleNode::Leaf(LeafNode::new(
-                bits_encode_msb(state_key.as_slice()),
-                LeafNodeData::Embedded(dirty_cache_entry.value.encode().unwrap()),
-            ));
+            let expected_updated_leaf_node =
+                MerkleNode::Leaf(expected_embedded_leaf(&state_key, &state_entry_change));
             assert_eq!(entry, Some(expected_updated_leaf_node));
 
             // Check `MerkleChangeSet.affected_paths`
@@ -1244,13 +1231,13 @@ mod tests {
 
         #[tokio::test]
         async fn test_update_db_commit() {
-            let (merkle_db, state_key, dirty_cache_entry) = setup_update().await;
+            let (merkle_db, state_key, state_entry_change) = setup_update().await;
             let mut merkle_manager = MerkleManager::new(merkle_db);
-            let dirty_cache_entries = [(state_key.clone(), dirty_cache_entry.clone())];
+            let state_entry_changes = [(state_key.clone(), state_entry_change.clone())];
 
             let state_db_writes = merkle_manager
                 .commit_dirty_state_cache_to_merkle_db_and_produce_state_db_write_set(
-                    &dirty_cache_entries,
+                    &state_entry_changes,
                 )
                 .await
                 .unwrap();
@@ -1261,14 +1248,11 @@ mod tests {
             let updated_leaf = merkle_manager.merkle_db.get_leaf(&state_key).await.unwrap();
             assert_eq!(
                 updated_leaf,
-                Some(LeafNode::new(
-                    bits_encode_msb(state_key.as_slice()),
-                    LeafNodeData::Embedded(dirty_cache_entry.value.encode().unwrap()),
-                ))
+                Some(expected_embedded_leaf(&state_key, &state_entry_change))
             );
         }
 
-        async fn setup_remove_with_branch_sibling() -> (MerkleDB, StateKey, CacheEntry) {
+        async fn setup_remove_with_branch_sibling() -> (MerkleDB, StateKey, StateEntryChange) {
             let _temp_dir = tempdir().unwrap();
             let db_path = _temp_dir.path().join("test_merkle_db");
             let merkle_db = open_merkle_db(db_path);
@@ -1311,21 +1295,19 @@ mod tests {
                 .await
                 .unwrap();
 
-            let mut dirty_cache_entry =
-                CacheEntry::new(StateEntryType::Timeslot(Timeslot::default()));
-            dirty_cache_entry.status = CacheEntryStatus::Dirty(StateMut::Remove);
+            let state_entry_change = StateEntryChange::Remove;
 
-            (merkle_db, state_key, dirty_cache_entry)
+            (merkle_db, state_key, state_entry_change)
         }
 
         #[tokio::test]
         async fn test_remove_with_branch_sibling_change_set() {
-            let (merkle_db, state_key, dirty_cache_entry) =
+            let (merkle_db, state_key, state_entry_change) =
                 setup_remove_with_branch_sibling().await;
             let mut merkle_manager = MerkleManager::new(merkle_db);
 
             merkle_manager
-                .insert_dirty_cache_entry_as_leaf_writes(&state_key, &dirty_cache_entry)
+                .insert_state_entry_change_as_leaf_writes(&state_key, &state_entry_change)
                 .await
                 .unwrap();
 
@@ -1358,14 +1340,14 @@ mod tests {
 
         #[tokio::test]
         async fn test_remove_with_branch_sibling_db_commit() {
-            let (merkle_db, state_key, dirty_cache_entry) =
+            let (merkle_db, state_key, state_entry_change) =
                 setup_remove_with_branch_sibling().await;
             let mut merkle_manager = MerkleManager::new(merkle_db);
-            let dirty_cache_entries = [(state_key.clone(), dirty_cache_entry.clone())];
+            let state_entry_changes = [(state_key.clone(), state_entry_change.clone())];
 
             let state_db_writes = merkle_manager
                 .commit_dirty_state_cache_to_merkle_db_and_produce_state_db_write_set(
-                    &dirty_cache_entries,
+                    &state_entry_changes,
                 )
                 .await
                 .unwrap();
@@ -1377,7 +1359,7 @@ mod tests {
             assert!(removed_leaf.is_none());
         }
 
-        async fn setup_remove_with_leaf_sibling() -> (MerkleDB, StateKey, CacheEntry) {
+        async fn setup_remove_with_leaf_sibling() -> (MerkleDB, StateKey, StateEntryChange) {
             let _temp_dir = tempdir().unwrap();
             let db_path = _temp_dir.path().join("test_merkle_db");
             let merkle_db = open_merkle_db(db_path);
@@ -1428,20 +1410,18 @@ mod tests {
                 .await
                 .unwrap();
 
-            let mut dirty_cache_entry =
-                CacheEntry::new(StateEntryType::Timeslot(Timeslot::default()));
-            dirty_cache_entry.status = CacheEntryStatus::Dirty(StateMut::Remove);
+            let state_entry_change = StateEntryChange::Remove;
 
-            (merkle_db, state_key, dirty_cache_entry)
+            (merkle_db, state_key, state_entry_change)
         }
 
         #[tokio::test]
         async fn test_remove_with_leaf_sibling_change_set() {
-            let (merkle_db, state_key, dirty_cache_entry) = setup_remove_with_leaf_sibling().await;
+            let (merkle_db, state_key, state_entry_change) = setup_remove_with_leaf_sibling().await;
             let mut merkle_manager = MerkleManager::new(merkle_db);
 
             merkle_manager
-                .insert_dirty_cache_entry_as_leaf_writes(&state_key, &dirty_cache_entry)
+                .insert_state_entry_change_as_leaf_writes(&state_key, &state_entry_change)
                 .await
                 .unwrap();
 
@@ -1504,13 +1484,13 @@ mod tests {
 
         #[tokio::test]
         async fn test_remove_with_leaf_sibling_db_commit() {
-            let (merkle_db, state_key, dirty_cache_entry) = setup_remove_with_leaf_sibling().await;
+            let (merkle_db, state_key, state_entry_change) = setup_remove_with_leaf_sibling().await;
             let mut merkle_manager = MerkleManager::new(merkle_db);
-            let dirty_cache_entries = [(state_key.clone(), dirty_cache_entry.clone())];
+            let state_entry_changes = [(state_key.clone(), state_entry_change.clone())];
 
             let state_db_writes = merkle_manager
                 .commit_dirty_state_cache_to_merkle_db_and_produce_state_db_write_set(
-                    &dirty_cache_entries,
+                    &state_entry_changes,
                 )
                 .await
                 .unwrap();
@@ -1539,7 +1519,8 @@ mod tests {
             assert_eq!(updated_sibling, Some(sibling));
         }
 
-        async fn setup_remove_two_adjacent_leaves() -> (MerkleDB, Vec<(StateKey, CacheEntry)>) {
+        async fn setup_remove_two_adjacent_leaves() -> (MerkleDB, Vec<(StateKey, StateEntryChange)>)
+        {
             let _temp_dir = tempdir().unwrap();
             let db_path = _temp_dir.path().join("test_merkle_db");
             let merkle_db = open_merkle_db(db_path);
@@ -1608,29 +1589,25 @@ mod tests {
                 .await
                 .unwrap();
 
-            let mut dirty_cache_entry_1011 =
-                CacheEntry::new(StateEntryType::Timeslot(Timeslot::new(2)));
-            dirty_cache_entry_1011.status = CacheEntryStatus::Dirty(StateMut::Remove);
+            let state_entry_change_1011 = StateEntryChange::Remove;
 
-            let mut dirty_cache_entry_1010 =
-                CacheEntry::new(StateEntryType::Timeslot(Timeslot::new(3)));
-            dirty_cache_entry_1010.status = CacheEntryStatus::Dirty(StateMut::Remove);
+            let state_entry_change_1010 = StateEntryChange::Remove;
 
-            let dirty_cache_entries = vec![
-                (state_key_1011, dirty_cache_entry_1011),
-                (state_key_1010, dirty_cache_entry_1010),
+            let state_entry_changes = vec![
+                (state_key_1011, state_entry_change_1011),
+                (state_key_1010, state_entry_change_1010),
             ];
 
-            (merkle_db, dirty_cache_entries)
+            (merkle_db, state_entry_changes)
         }
 
         #[tokio::test]
         async fn test_remove_two_adjacent_leaves_change_set() {
-            let (merkle_db, dirty_cache_entries) = setup_remove_two_adjacent_leaves().await;
+            let (merkle_db, state_entry_changes) = setup_remove_two_adjacent_leaves().await;
             let mut merkle_manager = MerkleManager::new(merkle_db);
 
             merkle_manager
-                .insert_dirty_cache_entries_as_leaf_writes(&dirty_cache_entries)
+                .insert_state_entry_changes_as_leaf_writes(&state_entry_changes)
                 .await
                 .unwrap();
 
@@ -1690,12 +1667,12 @@ mod tests {
 
         #[tokio::test]
         async fn test_remove_two_adjacent_leaves_db_commit() {
-            let (merkle_db, dirty_cache_entries) = setup_remove_two_adjacent_leaves().await;
+            let (merkle_db, state_entry_changes) = setup_remove_two_adjacent_leaves().await;
             let mut merkle_manager = MerkleManager::new(merkle_db);
 
             let state_db_writes = merkle_manager
                 .commit_dirty_state_cache_to_merkle_db_and_produce_state_db_write_set(
-                    &dirty_cache_entries,
+                    &state_entry_changes,
                 )
                 .await
                 .unwrap();
@@ -1741,7 +1718,7 @@ mod tests {
                 .is_none());
         }
 
-        async fn setup_add_two_adjacent_leaves() -> (MerkleDB, Vec<(StateKey, CacheEntry)>) {
+        async fn setup_add_two_adjacent_leaves() -> (MerkleDB, Vec<(StateKey, StateEntryChange)>) {
             let _temp_dir = tempdir().unwrap();
             let db_path = _temp_dir.path().join("test_merkle_db");
             let merkle_db = open_merkle_db(db_path);
@@ -1782,42 +1759,40 @@ mod tests {
             // Added state key #1: 1100_0110_10...0 (248 bits)
             let added_state_key_1 =
                 create_state_key_from_path_prefix(merkle_path![1, 1, 0, 0, 0, 1, 1, 0, 1, 0]);
-            let mut dirty_cache_entry_1 =
-                CacheEntry::new(StateEntryType::Timeslot(Timeslot::new(1)));
-            dirty_cache_entry_1.status = CacheEntryStatus::Dirty(StateMut::Add);
+            let state_entry_change_1 =
+                StateEntryChange::Add(Arc::new(StateEntryType::Timeslot(Timeslot::new(1))));
 
             // Added state key #2: 1100_0111_00...0 (248 bits)
             let added_state_key_2 =
                 create_state_key_from_path_prefix(merkle_path![1, 1, 0, 0, 0, 1, 1, 1, 0, 0]);
-            let mut dirty_cache_entry_2 =
-                CacheEntry::new(StateEntryType::Timeslot(Timeslot::new(2)));
-            dirty_cache_entry_2.status = CacheEntryStatus::Dirty(StateMut::Add);
+            let state_entry_change_2 =
+                StateEntryChange::Add(Arc::new(StateEntryType::Timeslot(Timeslot::new(2))));
 
-            let dirty_cache_entries = vec![
-                (added_state_key_1.clone(), dirty_cache_entry_1),
-                (added_state_key_2.clone(), dirty_cache_entry_2),
+            let state_entry_changes = vec![
+                (added_state_key_1.clone(), state_entry_change_1),
+                (added_state_key_2.clone(), state_entry_change_2),
             ];
 
-            (merkle_db, dirty_cache_entries)
+            (merkle_db, state_entry_changes)
         }
 
         #[tokio::test]
         async fn test_add_two_adjacent_leaves_change_set() {
-            let (merkle_db, dirty_cache_entries) = setup_add_two_adjacent_leaves().await;
+            let (merkle_db, state_entry_changes) = setup_add_two_adjacent_leaves().await;
             let mut merkle_manager = MerkleManager::new(merkle_db);
 
-            let added_state_key_1 = dirty_cache_entries[0].0.clone();
-            let dirty_cache_entry_1 = dirty_cache_entries[0].1.clone();
-            let expected_added_leaf_node_1 = MerkleNode::Leaf(LeafNode::new(
-                bits_encode_msb(added_state_key_1.as_slice()),
-                LeafNodeData::Embedded(dirty_cache_entry_1.value.encode().unwrap()),
+            let added_state_key_1 = state_entry_changes[0].0.clone();
+            let state_entry_change_1 = state_entry_changes[0].1.clone();
+            let expected_added_leaf_node_1 = MerkleNode::Leaf(expected_embedded_leaf(
+                &added_state_key_1,
+                &state_entry_change_1,
             ));
 
-            let added_state_key_2 = dirty_cache_entries[1].0.clone();
-            let dirty_cache_entry_2 = dirty_cache_entries[1].1.clone();
-            let expected_added_leaf_node_2 = MerkleNode::Leaf(LeafNode::new(
-                bits_encode_msb(added_state_key_2.as_slice()),
-                LeafNodeData::Embedded(dirty_cache_entry_2.value.encode().unwrap()),
+            let added_state_key_2 = state_entry_changes[1].0.clone();
+            let state_entry_change_2 = state_entry_changes[1].1.clone();
+            let expected_added_leaf_node_2 = MerkleNode::Leaf(expected_embedded_leaf(
+                &added_state_key_2,
+                &state_entry_change_2,
             ));
 
             // LCP node path: 1100_0011_00...
@@ -1834,7 +1809,7 @@ mod tests {
             ));
 
             merkle_manager
-                .insert_dirty_cache_entries_as_leaf_writes(&dirty_cache_entries)
+                .insert_state_entry_changes_as_leaf_writes(&state_entry_changes)
                 .await
                 .unwrap();
 
@@ -1958,22 +1933,18 @@ mod tests {
 
         #[tokio::test]
         async fn test_add_two_adjacent_leaves_db_commit() {
-            let (merkle_db, dirty_cache_entries) = setup_add_two_adjacent_leaves().await;
+            let (merkle_db, state_entry_changes) = setup_add_two_adjacent_leaves().await;
             let mut merkle_manager = MerkleManager::new(merkle_db);
 
-            let added_state_key_1 = dirty_cache_entries[0].0.clone();
-            let dirty_cache_entry_1 = dirty_cache_entries[0].1.clone();
-            let expected_added_leaf_1 = LeafNode::new(
-                bits_encode_msb(added_state_key_1.as_slice()),
-                LeafNodeData::Embedded(dirty_cache_entry_1.value.encode().unwrap()),
-            );
+            let added_state_key_1 = state_entry_changes[0].0.clone();
+            let state_entry_change_1 = state_entry_changes[0].1.clone();
+            let expected_added_leaf_1 =
+                expected_embedded_leaf(&added_state_key_1, &state_entry_change_1);
 
-            let added_state_key_2 = dirty_cache_entries[1].0.clone();
-            let dirty_cache_entry_2 = dirty_cache_entries[1].1.clone();
-            let expected_added_leaf_2 = LeafNode::new(
-                bits_encode_msb(added_state_key_2.as_slice()),
-                LeafNodeData::Embedded(dirty_cache_entry_2.value.encode().unwrap()),
-            );
+            let added_state_key_2 = state_entry_changes[1].0.clone();
+            let state_entry_change_2 = state_entry_changes[1].1.clone();
+            let expected_added_leaf_2 =
+                expected_embedded_leaf(&added_state_key_2, &state_entry_change_2);
 
             // LCP node path: 1100_0011_00...
             let mut lcp_node_state_key_merkle_path = merkle_path![1, 1, 0, 0, 0, 0, 1, 1, 0, 0];
@@ -1990,7 +1961,7 @@ mod tests {
 
             let state_db_writes = merkle_manager
                 .commit_dirty_state_cache_to_merkle_db_and_produce_state_db_write_set(
-                    &dirty_cache_entries,
+                    &state_entry_changes,
                 )
                 .await
                 .unwrap();

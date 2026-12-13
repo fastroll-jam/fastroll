@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 use crate::{
-    cache::CacheEntry,
+    cache::StateEntryChange,
     error::StateManagerError,
     merkle_interface::manager::{DBWriteSetWithRoot, MerkleManager},
 };
@@ -19,15 +19,15 @@ pub(crate) enum MerkleCommand {
         state_key: StateKey,
         resp: oneshot::Sender<Result<Option<LeafNodeData>, StateMerkleError>>,
     },
-    /// Processes and commits the provided dirty state cache entries directly into the `MerkleDB`.
+    /// Processes and commits the provided state entry changes directly into the `MerkleDB`.
     /// Equivalent to combination of `PrepareDirtyCacheCommit` & `ApplyDirtyCacheCommit`
     CommitDirtyCache {
-        dirty_entries: Vec<(StateKey, CacheEntry)>,
+        state_entry_changes: Vec<(StateKey, StateEntryChange)>,
         resp: oneshot::Sender<Result<Vec<StateDBWrite>, StateMerkleError>>,
     },
-    /// Prepares `DBWriteSetWithRoot` by processing the provided dirty state cache entries.
+    /// Prepares `DBWriteSetWithRoot` by processing the provided state entry changes.
     PrepareDirtyCacheCommit {
-        dirty_entries: Vec<(StateKey, CacheEntry)>,
+        state_entry_changes: Vec<(StateKey, StateEntryChange)>,
         resp: oneshot::Sender<Result<Option<DBWriteSetWithRoot>, StateMerkleError>>,
     },
     /// Commits the prepared `DBWriteSetWithRoot` into the `MerkleDB`.
@@ -70,11 +70,11 @@ impl MerkleManagerHandle {
 
     pub(crate) async fn commit_dirty_cache(
         &self,
-        dirty_entries: Vec<(StateKey, CacheEntry)>,
+        state_entry_changes: Vec<(StateKey, StateEntryChange)>,
     ) -> Result<Vec<StateDBWrite>, StateManagerError> {
         let (resp, recv) = oneshot::channel();
         let command = MerkleCommand::CommitDirtyCache {
-            dirty_entries,
+            state_entry_changes,
             resp,
         };
         self.sender
@@ -88,11 +88,11 @@ impl MerkleManagerHandle {
 
     pub(crate) async fn prepare_dirty_cache_commit(
         &self,
-        dirty_entries: Vec<(StateKey, CacheEntry)>,
+        state_entry_changes: Vec<(StateKey, StateEntryChange)>,
     ) -> Result<Option<DBWriteSetWithRoot>, StateManagerError> {
         let (resp, recv) = oneshot::channel();
         let command = MerkleCommand::PrepareDirtyCacheCommit {
-            dirty_entries,
+            state_entry_changes,
             resp,
         };
         self.sender
@@ -143,24 +143,24 @@ impl MerkleActor {
                     let _ = resp.send(retrieval_result);
                 }
                 MerkleCommand::CommitDirtyCache {
-                    dirty_entries,
+                    state_entry_changes,
                     resp,
                 } => {
                     let commit_result = self
                         .manager
                         .commit_dirty_state_cache_to_merkle_db_and_produce_state_db_write_set(
-                            &dirty_entries,
+                            &state_entry_changes,
                         )
                         .await;
                     let _ = resp.send(commit_result);
                 }
                 MerkleCommand::PrepareDirtyCacheCommit {
-                    dirty_entries,
+                    state_entry_changes,
                     resp,
                 } => {
                     let prepare_result = self
                         .manager
-                        .prepare_dirty_cache_commit(&dirty_entries)
+                        .prepare_dirty_cache_commit(&state_entry_changes)
                         .await;
                     let _ = resp.send(prepare_result);
                 }

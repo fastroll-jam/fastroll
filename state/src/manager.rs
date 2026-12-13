@@ -1,5 +1,5 @@
 use crate::{
-    cache::{CacheEntry, CacheEntryStatus, StateCache, StateMut},
+    cache::{DirtyEntry, StateCache, StateCacheRead, StateEntryChange, StateMut},
     error::StateManagerError,
     merkle_interface::{
         actor::{MerkleActor, MerkleCommand, MerkleManagerHandle},
@@ -45,10 +45,12 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use tokio::sync::mpsc;
 use tracing::{debug_span, instrument};
 
+/// Artifact of a staged block's state commitment, which holds the DB write set, the new state root and the state entry changes.
+/// Produced by `prepare_dirty_cache_commit` and consumed by `apply_dirty_cache_commit`.
 #[derive(Clone)]
 pub struct StateCommitArtifact {
     db_write_set_with_root: DBWriteSetWithRoot,
-    dirty_cache_entries: Vec<(StateKey, CacheEntry)>,
+    state_entry_changes: Vec<(StateKey, StateEntryChange)>,
 }
 
 /// Compact representation of staged state changes without mutating storage.
@@ -68,16 +70,11 @@ impl StateCommitArtifact {
     /// This is primarily used by fuzzing utilities to reconstruct a staged state
     /// without applying the commit to storage.
     pub fn state_delta_entries(&self) -> Result<Vec<(StateKey, StateDelta)>, StateManagerError> {
-        let mut state_deltas = Vec::with_capacity(self.dirty_cache_entries.len());
-        for (key, entry) in &self.dirty_cache_entries {
-            let delta = match entry.status {
-                CacheEntryStatus::Dirty(StateMut::Remove) => StateDelta::Remove,
-                CacheEntryStatus::Dirty(StateMut::Add)
-                | CacheEntryStatus::Dirty(StateMut::Update)
-                | CacheEntryStatus::Clean => {
-                    let encoded = entry.value.as_ref().encode()?;
-                    StateDelta::Write(encoded)
-                }
+        let mut state_deltas = Vec::with_capacity(self.state_entry_changes.len());
+        for (key, change) in &self.state_entry_changes {
+            let delta = match change.posterior_value() {
+                Some(value) => StateDelta::Write(value.as_ref().encode()?),
+                None => StateDelta::Remove,
             };
             state_deltas.push((key.clone(), delta));
         }
@@ -530,10 +527,15 @@ impl StateManager {
         state_key: &StateKey,
     ) -> Result<Option<Vec<u8>>, StateManagerError> {
         // Check the cache
-        if let Some(entry) = self.cache.get_entry(state_key) {
-            if let StateEntryType::Raw(octets) = entry.value.as_ref() {
-                return Ok(Some(octets.clone().into_vec()));
+        match self.cache.get_posterior_value(state_key) {
+            // The entry was removed since the last commit
+            StateCacheRead::Absent => return Ok(None),
+            StateCacheRead::Present(value) => {
+                if let StateEntryType::Raw(octets) = value.as_ref() {
+                    return Ok(Some(octets.clone().into_vec()));
+                }
             }
+            StateCacheRead::NotCached => {}
         }
         self.retrieve_state_encoded(state_key).await
     }
@@ -559,12 +561,13 @@ impl StateManager {
             )));
         }
 
-        self.cache.insert_entry(
+        self.cache.insert_dirty_entry(
             state_key.clone(),
-            CacheEntry {
+            DirtyEntry {
                 clean_snapshot: None,
-                value: Arc::new(StateEntryType::Raw(Octets::from_vec(state_val))),
-                status: CacheEntryStatus::Dirty(StateMut::Add),
+                change: StateEntryChange::Add(Arc::new(StateEntryType::Raw(Octets::from_vec(
+                    state_val,
+                )))),
             },
         );
         Ok(())
@@ -579,12 +582,13 @@ impl StateManager {
         let old_state = self.get_raw_state_entry_from_db(state_key).await?.ok_or(
             StateManagerError::StateKeyNotInitialized(state_key.encode_hex()),
         )?;
-        self.cache.insert_entry(
+        self.cache.insert_dirty_entry(
             state_key.clone(),
-            CacheEntry {
+            DirtyEntry {
                 clean_snapshot: Some(Arc::new(StateEntryType::Raw(Octets::from_vec(old_state)))),
-                value: Arc::new(StateEntryType::Raw(Octets::from_vec(new_val))),
-                status: CacheEntryStatus::Dirty(StateMut::Update),
+                change: StateEntryChange::Update(Arc::new(StateEntryType::Raw(Octets::from_vec(
+                    new_val,
+                )))),
             },
         );
         Ok(())
@@ -598,12 +602,11 @@ impl StateManager {
         let old_state = self.get_raw_state_entry_from_db(state_key).await?.ok_or(
             StateManagerError::StateKeyNotInitialized(state_key.encode_hex()),
         )?;
-        self.cache.insert_entry(
+        self.cache.insert_dirty_entry(
             state_key.clone(),
-            CacheEntry {
-                value: Arc::new(StateEntryType::Raw(Octets::default())),
+            DirtyEntry {
                 clean_snapshot: Some(Arc::new(StateEntryType::Raw(Octets::from_vec(old_state)))),
-                status: CacheEntryStatus::Dirty(StateMut::Remove),
+                change: StateEntryChange::Remove,
             },
         );
         Ok(())
@@ -614,25 +617,18 @@ impl StateManager {
     where
         T: StateComponent,
     {
-        if let Some(entry) = self.cache.get_entry(state_key) {
-            if let CacheEntryStatus::Dirty(StateMut::Remove) = entry.status {
-                return None;
-            }
-            if let Some(state_entry) = T::from_entry_type(&entry.value) {
-                return Some(state_entry.clone());
-            }
+        match self.cache.get_posterior_value(state_key) {
+            StateCacheRead::Present(value) => T::from_entry_type(&value).cloned(),
+            StateCacheRead::Absent | StateCacheRead::NotCached => None,
         }
-        None
     }
 
-    fn insert_clean_cache_entry_and_snapshot<T>(&self, state_key: &StateKey, state_entry: T)
+    fn insert_clean_cache_entry<T>(&self, state_key: &StateKey, state_entry: T)
     where
         T: StateComponent,
     {
-        self.cache.insert_clean_entry_unless_dirty(
-            state_key.clone(),
-            CacheEntry::new(T::into_entry_type(state_entry)),
-        );
+        self.cache
+            .insert_clean_entry_unless_dirty(state_key.clone(), T::into_entry_type(state_entry));
     }
 
     // Note: test-only
@@ -755,18 +751,18 @@ impl StateManager {
     pub async fn prepare_dirty_cache_commit(
         &self,
     ) -> Result<Option<StateCommitArtifact>, StateManagerError> {
-        let dirty_cache_entries = self.cache.collect_dirty();
+        let state_entry_changes = self.cache.collect_state_entry_changes();
         tracing::debug!(
             "preparing commitment for {} dirty cache entries",
-            dirty_cache_entries.len()
+            state_entry_changes.len()
         );
-        if dirty_cache_entries.is_empty() {
+        if state_entry_changes.is_empty() {
             return Ok(None);
         }
 
         if let Some(db_write_set_with_root) = self
             .merkle_manager
-            .prepare_dirty_cache_commit(dirty_cache_entries.clone())
+            .prepare_dirty_cache_commit(state_entry_changes.clone())
             .await?
         {
             // Rollback the state cache after producing the artifact
@@ -774,7 +770,7 @@ impl StateManager {
 
             Ok(Some(StateCommitArtifact {
                 db_write_set_with_root,
-                dirty_cache_entries,
+                state_entry_changes,
             }))
         } else {
             Ok(None)
@@ -812,26 +808,28 @@ impl StateManager {
 
         // Sync up the state cache with the global state.
         self.cache
-            .apply_deferred_commit(&artifact.dirty_cache_entries);
+            .apply_deferred_commit(&artifact.state_entry_changes);
 
         Ok(())
     }
 
-    /// Collects all dirty cache entries after state transition, then directly commit them into
-    /// `MerkleDB` and `StateDB` as a single synchronous batch write operation.
-    /// After committing to the databases, marks the committed cache entries as clean.
+    /// Collects the state entry changes after a state transition and commits them into `MerkleDB` and `StateDB` in one synchronous batch write.
+    /// After the commit, added and updated values become clean entries and the dirty entries are cleared.
     #[instrument(level = "debug", skip(self), name = "commit_cache")]
     pub async fn commit_dirty_cache(&self) -> Result<(), StateManagerError> {
-        let dirty_entries = self.cache.collect_dirty();
-        tracing::debug!("committing {} dirty cache entries", dirty_entries.len());
-        if dirty_entries.is_empty() {
+        let state_entry_changes = self.cache.collect_state_entry_changes();
+        tracing::debug!(
+            "committing {} dirty cache entries",
+            state_entry_changes.len()
+        );
+        if state_entry_changes.is_empty() {
             return Ok(());
         }
 
         // Commit to MerkleDB and take the produced write set for the StateDB
         let state_db_writes = self
             .merkle_manager
-            .commit_dirty_cache(dirty_entries.clone())
+            .commit_dirty_cache(state_entry_changes.clone())
             .await?;
 
         // Commit to the StateDB
@@ -846,7 +844,7 @@ impl StateManager {
             .await?;
 
         // Sync up the state cache with the global state.
-        self.cache.apply_direct_commit(&dirty_entries);
+        self.cache.apply_direct_commit(&state_entry_changes);
 
         Ok(())
     }
@@ -873,7 +871,7 @@ impl StateManager {
     }
 
     /// Gets the prior value of a state entry (e.g. `ρ`), which is the value in the DB until the next commit.
-    /// Reads `clean_snapshot` of the cache entry, or the DB when the key is not cached.
+    /// Reads the prior value from the cache, or the DB when the key is not cached.
     async fn get_clean_state_entry_internal<T>(
         &self,
         state_key: &StateKey,
@@ -882,14 +880,15 @@ impl StateManager {
         T: StateComponent,
     {
         // Check the cache
-        if let Some(entry) = self.cache.get_entry(state_key) {
-            let Some(clean_snapshot) = entry.clean_snapshot else {
-                return Ok(None); // the DB holds no value for the key
-            };
-            // A test-only `Raw` snapshot is not typed, so the value is read from the DB below
-            if let Some(state_entry) = T::from_entry_type(&clean_snapshot) {
-                return Ok(Some(state_entry.clone()));
+        match self.cache.get_prior_value(state_key) {
+            StateCacheRead::Absent => return Ok(None), // the DB holds no value for the key
+            StateCacheRead::Present(value_in_db) => {
+                // A test-only `Raw` value is not typed, so the value is read from the DB below
+                if let Some(state_entry) = T::from_entry_type(&value_in_db) {
+                    return Ok(Some(state_entry.clone()));
+                }
             }
+            StateCacheRead::NotCached => {}
         }
 
         // Retrieve the state from the DB
@@ -897,7 +896,7 @@ impl StateManager {
             return Ok(None);
         };
         // Insert the entry into the cache
-        self.insert_clean_cache_entry_and_snapshot(state_key, state_entry.clone());
+        self.insert_clean_cache_entry(state_key, state_entry.clone());
         Ok(Some(state_entry))
     }
 
@@ -909,22 +908,21 @@ impl StateManager {
         T: StateComponent,
     {
         // Check the cache
-        if let Some(entry) = self.cache.get_entry(state_key) {
-            // Cache entry exists and marked as removed
-            if let CacheEntryStatus::Dirty(StateMut::Remove) = entry.status {
-                return Ok(None);
+        match self.cache.get_posterior_value(state_key) {
+            // The entry was removed since the last commit
+            StateCacheRead::Absent => return Ok(None),
+            StateCacheRead::Present(value) => {
+                // Special handling for the test-only `Raw` type
+                if let StateEntryType::Raw(raw_octets) = value.as_ref() {
+                    let state_entry = T::decode(&mut raw_octets.as_slice())?;
+                    self.insert_clean_cache_entry(state_key, state_entry.clone());
+                    return Ok(Some(state_entry));
+                }
+                let state_entry =
+                    T::from_entry_type(&value).ok_or(StateManagerError::UnexpectedEntryType)?;
+                return Ok(Some(state_entry.clone()));
             }
-
-            // Special handling for the test-only `Raw` type
-            if let StateEntryType::Raw(raw_octets) = entry.value.as_ref() {
-                let state_entry = T::decode(&mut raw_octets.as_slice())?;
-                self.insert_clean_cache_entry_and_snapshot(state_key, state_entry.clone());
-                return Ok(Some(state_entry));
-            }
-
-            let state_entry =
-                T::from_entry_type(&entry.value).ok_or(StateManagerError::UnexpectedEntryType)?;
-            return Ok(Some(state_entry.clone()));
+            StateCacheRead::NotCached => {}
         }
 
         // The state entry not found from the cache; retrieve it from the DB
@@ -932,7 +930,7 @@ impl StateManager {
             return Ok(None);
         };
         // Insert the entry into the cache
-        self.insert_clean_cache_entry_and_snapshot(state_key, state_entry.clone());
+        self.insert_clean_cache_entry(state_key, state_entry.clone());
         Ok(Some(state_entry))
     }
 
@@ -953,14 +951,14 @@ impl StateManager {
         }
 
         // `with_mut_entry` uses this value only when the key holds no dirty entry, so that it is the value in the DB
-        let Some(clean_value) = self.get_state_entry_internal::<T>(state_key).await? else {
+        let Some(value_in_db) = self.get_state_entry_internal::<T>(state_key).await? else {
             return Err(StateManagerError::StateKeyNotInitialized(
                 state_key.encode_hex(),
             ));
         };
 
         self.cache
-            .with_mut_entry(state_key, clean_value, state_mut, f)
+            .with_mut_entry(state_key, value_in_db, state_mut, f)
     }
 
     async fn add_state_entry_internal<T>(
@@ -987,19 +985,8 @@ impl StateManager {
             )));
         }
 
-        // Keeps the value in the DB of an entry removed since the last commit
-        let clean_snapshot = self
-            .cache
-            .get_entry(state_key)
-            .and_then(|entry| entry.clean_snapshot);
-        self.cache.insert_entry(
-            state_key.clone(),
-            CacheEntry {
-                clean_snapshot,
-                value: Arc::new(state_entry.into_entry_type()),
-                status: CacheEntryStatus::Dirty(StateMut::Add),
-            },
-        );
+        self.cache
+            .add_entry(state_key.clone(), state_entry.into_entry_type());
 
         Ok(())
     }
