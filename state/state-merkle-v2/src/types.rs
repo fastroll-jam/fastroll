@@ -46,6 +46,8 @@ pub enum StateMerkleError {
     InvalidNodeHashLength(usize),
     #[error("Merkle path unknown for state key: {0}")]
     MerklePathUnknownForStateKey(String),
+    #[error("Leaf already exists for state key: {0}")]
+    LeafAlreadyExistsForStateKey(String),
     #[error("Merkle trie is not initialized yet")]
     MerkleTrieNotInitialized,
     #[error("A node that corresponds to the given merkle path is not found either from MerkleDB or MerkleChangeSet"

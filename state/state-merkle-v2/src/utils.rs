@@ -33,8 +33,9 @@ pub(crate) fn bitvec_to_hash(data: BitVec<u8, Msb0>) -> Result<Hash32, StateMerk
         .map_err(|_| StateMerkleError::InvalidByteLength(data_len))
 }
 
-/// Derives two shortest merkle paths of two leaves with the given state keys
-/// where they diverge.
+/// Derives two shortest merkle paths of two leaves with the given state keys where they diverge.
+///
+/// The two state keys must differ. Equal keys never diverge, and the function panics on them.
 pub fn derive_final_leaf_paths(
     state_key_bv_1: BitVec<u8, Msb0>,
     state_key_bv_2: BitVec<u8, Msb0>,
