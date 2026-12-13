@@ -206,6 +206,7 @@ impl MerkleManager {
     /// Depending on the kinds of the state mutations, the trie structure is updated differently.
     ///
     /// The change is the net change against the trie, which `StateCache` guarantees. `Add` expects a key that has no leaf, while `Update` and `Remove` expect a key that has one.
+    /// A change that breaks this fails with `LeafAlreadyExistsForStateKey` or `MerklePathUnknownForStateKey`.
     async fn insert_state_entry_change_as_leaf_writes(
         &mut self,
         state_key: &StateKey,
@@ -248,6 +249,15 @@ impl MerkleManager {
                     Some(MerkleNode::Leaf(sibling_candidate)) => {
                         // Add case 2. New leaf is extending the leaf node,
                         // which will be its sibling after the processing.
+                        let sibling_state_key_bv = sibling_candidate.state_key_bv.clone();
+                        let new_leaf_state_key_bv = bits_encode_msb(state_key.as_slice());
+                        // The longest common path node of a key that has a leaf is that leaf, which cannot become its own sibling
+                        if sibling_state_key_bv == new_leaf_state_key_bv {
+                            return Err(StateMerkleError::LeafAlreadyExistsForStateKey(format!(
+                                "{state_key}"
+                            )));
+                        }
+
                         let (leaf, maybe_state_db_write) =
                             Self::state_entry_to_leaf_node_and_state_db_write_set(
                                 state_key, value,
@@ -255,8 +265,6 @@ impl MerkleManager {
 
                         // Compare state keys of the new leaf node and its sibling candidate
                         // to determine the final merkle path of those two leaves after processing.
-                        let sibling_state_key_bv = sibling_candidate.state_key_bv.clone();
-                        let new_leaf_state_key_bv = bits_encode_msb(state_key.as_slice());
                         let (sibling_path, new_leaf_path) = derive_final_leaf_paths(
                             sibling_state_key_bv.clone(),
                             new_leaf_state_key_bv,
@@ -830,7 +838,8 @@ mod tests {
             create_dummy_regular_leaf, create_dummy_single_child_branch,
             create_state_key_from_path_prefix,
         };
-        use std::sync::Arc;
+        use std::{error::Error, sync::Arc};
+        use tempfile::TempDir;
 
         /// Builds the leaf node that a change with a small posterior value writes for the state key, with the value embedded.
         fn expected_embedded_leaf(
@@ -847,6 +856,18 @@ mod tests {
                         .expect("the posterior value encodes"),
                 ),
             )
+        }
+
+        /// Returns a Merkle manager on a new DB, with the DB directory that must outlive it.
+        fn new_merkle_manager() -> (TempDir, MerkleManager) {
+            let temp_dir = tempdir().unwrap();
+            let merkle_db = open_merkle_db(temp_dir.path().join("test_merkle_db"));
+            (temp_dir, MerkleManager::new(merkle_db))
+        }
+
+        /// Builds the addition of a small value, which the commit embeds in the leaf.
+        fn add_timeslot(slot: u32) -> StateEntryChange {
+            StateEntryChange::Add(Arc::new(StateEntryType::Timeslot(Timeslot::new(slot))))
         }
 
         async fn setup_add_with_lcp_branch() -> (MerkleDB, StateKey, StateEntryChange) {
@@ -2028,6 +2049,50 @@ mod tests {
                 .await
                 .unwrap()
                 .is_some());
+        }
+
+        #[tokio::test]
+        async fn test_add_of_key_with_leaf_returns_error() -> Result<(), Box<dyn Error>> {
+            let (_temp_dir, mut merkle_manager) = new_merkle_manager();
+            let state_key = create_state_key_from_path_prefix(merkle_path![1, 0]);
+            merkle_manager
+                .commit_dirty_state_cache_to_merkle_db_and_produce_state_db_write_set(&[(
+                    state_key.clone(),
+                    add_timeslot(1),
+                )])
+                .await?;
+
+            // The DB holds the leaf of the key, so a second `Add` breaks the net change contract
+            let prepare_result = merkle_manager
+                .prepare_dirty_cache_commit(&[(state_key, add_timeslot(2))])
+                .await;
+
+            assert!(matches!(
+                prepare_result,
+                Err(StateMerkleError::LeafAlreadyExistsForStateKey(_))
+            ));
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn test_add_of_key_added_earlier_in_same_changes_returns_error(
+        ) -> Result<(), Box<dyn Error>> {
+            let (_temp_dir, mut merkle_manager) = new_merkle_manager();
+            let state_key = create_state_key_from_path_prefix(merkle_path![1, 0]);
+
+            // The first `Add` puts the leaf of the key in the change set, so the second one breaks the net change contract
+            let prepare_result = merkle_manager
+                .prepare_dirty_cache_commit(&[
+                    (state_key.clone(), add_timeslot(1)),
+                    (state_key, add_timeslot(2)),
+                ])
+                .await;
+
+            assert!(matches!(
+                prepare_result,
+                Err(StateMerkleError::LeafAlreadyExistsForStateKey(_))
+            ));
+            Ok(())
         }
     }
 }
