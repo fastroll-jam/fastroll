@@ -3,12 +3,9 @@ use crate::{cache::StateEntryChange, state_utils::StateEntryType};
 use fr_codec::prelude::*;
 use fr_common::{ByteEncodable, MerkleRoot, NodeHash, StateKey, HASH_SIZE};
 use fr_crypto::{hash, Blake2b256};
-use fr_db::core::cached_db::DBKey;
+use fr_db::{core::cached_db::DBKey, WriteBatch};
 use fr_state_merkle_v2::{
-    merkle_change_set::{
-        DBWriteSet, MerkleChangeSet, MerkleDBLeafPathsWrite, MerkleDBNodesWrite,
-        MerkleDBWriteBatch, StateDBWrite,
-    },
+    merkle_change_set::{DBWriteSet, MerkleChangeSet, StateDBWrite},
     merkle_db::MerkleDB,
     types::{BranchNode, LeafNode, LeafNodeData, MerkleNode, MerklePath, StateMerkleError},
     utils::{bits_decode_msb, bits_encode_msb, derive_final_leaf_paths},
@@ -653,37 +650,6 @@ impl MerkleManager {
         Ok(new_merkle_root)
     }
 
-    /// Generates a write batch for `MerkleDB` from the provided write sets.
-    fn generate_merkle_db_write_batch_from_write_set(
-        &mut self,
-        nodes_write_set: &[MerkleDBNodesWrite],
-        leaf_paths_write_set: &[MerkleDBLeafPathsWrite],
-    ) -> Result<MerkleDBWriteBatch, StateMerkleError> {
-        let mut merkle_db_write_sets = DBWriteSet {
-            state_db_write_set: vec![], // not using this here
-            merkle_db_nodes_write_set: nodes_write_set.to_vec(),
-            merkle_db_leaf_paths_write_set: leaf_paths_write_set.to_vec(),
-        };
-
-        let merkle_db_write_batch = merkle_db_write_sets.generate_merkle_db_write_batch(
-            self.merkle_db.nodes_cf_handle()?,
-            self.merkle_db.leaf_paths_cf_handle()?,
-        )?;
-        Ok(merkle_db_write_batch)
-    }
-
-    /// Commits the provided write batch into the `MerkleDB`.
-    async fn commit_write_batch(
-        &self,
-        batch: MerkleDBWriteBatch,
-        nodes_writes: &[MerkleDBNodesWrite],
-        leaf_paths_writes: &[MerkleDBLeafPathsWrite],
-    ) -> Result<(), StateMerkleError> {
-        self.merkle_db
-            .commit_write_batch(batch, nodes_writes, leaf_paths_writes)
-            .await
-    }
-
     /// Processes the provided state entry changes into `DBWriteSetWithRoot` ready for later commitment to DBs.
     ///
     /// The `MerkleChangeSet` is cleared before returning, whether the prepare succeeds or fails.
@@ -723,45 +689,26 @@ impl MerkleManager {
         }))
     }
 
+    /// Commits a prepared write set into the `MerkleDB` and moves the Merkle root to the new one.
+    ///
+    /// `state_commit_write_batch` already holds the other writes of the same state commit (e.g. the `StateDB` writes, which `StateManager` puts in). The node and leaf path writes join them, so the whole commit reaches the DB in one atomic write.
+    /// The `MerkleDB` caches and the Merkle root change only after that write succeeds. A failed apply leaves the DB and the `MerkleManager` as they were, so the same write set can be applied again.
     pub async fn apply_dirty_cache_commit(
         &mut self,
         prepared: DBWriteSetWithRoot,
+        state_commit_write_batch: WriteBatch,
     ) -> Result<(), StateMerkleError> {
-        let merkle_db_write_batch = self.generate_merkle_db_write_batch_from_write_set(
-            &prepared.db_write_set.merkle_db_nodes_write_set,
-            &prepared.db_write_set.merkle_db_leaf_paths_write_set,
-        )?;
+        self.merkle_db
+            .commit_write_batch(
+                state_commit_write_batch,
+                &prepared.db_write_set.merkle_db_nodes_write_set,
+                &prepared.db_write_set.merkle_db_leaf_paths_write_set,
+            )
+            .await?;
 
-        // Commit the produced write batch into the `MerkleDB`
-        self.commit_write_batch(
-            merkle_db_write_batch,
-            &prepared.db_write_set.merkle_db_nodes_write_set,
-            &prepared.db_write_set.merkle_db_leaf_paths_write_set,
-        )
-        .await?;
-
-        // Update the Merkle root at the DB
+        // Move the in-memory Merkle root, now that the write succeeded
         self.merkle_db.update_root(prepared.new_merkle_root);
         Ok(())
-    }
-
-    /// Processes the provided state entry changes to change internal structure of the
-    /// state merkle trie and commits the changes into the `MerkleDB`.
-    /// Then, returns write set for the `StateDB`.
-    ///
-    /// Used for committing the state entry changes of a block into the DBs at once, skipping the staging phase.
-    pub async fn commit_dirty_state_cache_to_merkle_db_and_produce_state_db_write_set(
-        &mut self,
-        state_entry_changes: &[(StateKey, StateEntryChange)],
-    ) -> Result<Vec<StateDBWrite>, StateMerkleError> {
-        let Some(prepared) = self.prepare_dirty_cache_commit(state_entry_changes).await? else {
-            // Merkle trie unchanged
-            return Ok(vec![]);
-        };
-
-        let state_db_write_set = prepared.db_write_set.state_db_write_set.clone();
-        self.apply_dirty_cache_commit(prepared).await?;
-        Ok(state_db_write_set)
     }
 }
 
@@ -850,6 +797,27 @@ mod tests {
                         .expect("the posterior value encodes"),
                 ),
             )
+        }
+
+        /// Prepares and applies the state entry changes as one commit that has no `StateDB` writes in its batch.
+        /// Returns the `StateDB` write set of the commit.
+        async fn commit_state_entry_changes(
+            merkle_manager: &mut MerkleManager,
+            state_entry_changes: &[(StateKey, StateEntryChange)],
+        ) -> Result<Vec<StateDBWrite>, StateMerkleError> {
+            let Some(prepared) = merkle_manager
+                .prepare_dirty_cache_commit(state_entry_changes)
+                .await?
+            else {
+                // Merkle trie unchanged
+                return Ok(vec![]);
+            };
+
+            let state_db_write_set = prepared.db_write_set.state_db_write_set.clone();
+            merkle_manager
+                .apply_dirty_cache_commit(prepared, WriteBatch::default())
+                .await?;
+            Ok(state_db_write_set)
         }
 
         /// Returns a Merkle manager on a new DB, with the DB directory that must outlive it.
@@ -953,12 +921,10 @@ mod tests {
             let mut merkle_manager = MerkleManager::new(merkle_db);
             let state_entry_changes = [(state_key.clone(), state_entry_change.clone())];
 
-            let state_db_writes = merkle_manager
-                .commit_dirty_state_cache_to_merkle_db_and_produce_state_db_write_set(
-                    &state_entry_changes,
-                )
-                .await
-                .unwrap();
+            let state_db_writes =
+                commit_state_entry_changes(&mut merkle_manager, &state_entry_changes)
+                    .await
+                    .unwrap();
 
             assert!(state_db_writes.is_empty()); // No state db writes
 
@@ -1109,12 +1075,10 @@ mod tests {
             let mut merkle_manager = MerkleManager::new(merkle_db);
             let state_entry_changes = [(state_key.clone(), state_entry_change.clone())];
 
-            let state_db_writes = merkle_manager
-                .commit_dirty_state_cache_to_merkle_db_and_produce_state_db_write_set(
-                    &state_entry_changes,
-                )
-                .await
-                .unwrap();
+            let state_db_writes =
+                commit_state_entry_changes(&mut merkle_manager, &state_entry_changes)
+                    .await
+                    .unwrap();
 
             assert!(state_db_writes.is_empty()); // No state db writes
 
@@ -1252,12 +1216,10 @@ mod tests {
             let mut merkle_manager = MerkleManager::new(merkle_db);
             let state_entry_changes = [(state_key.clone(), state_entry_change.clone())];
 
-            let state_db_writes = merkle_manager
-                .commit_dirty_state_cache_to_merkle_db_and_produce_state_db_write_set(
-                    &state_entry_changes,
-                )
-                .await
-                .unwrap();
+            let state_db_writes =
+                commit_state_entry_changes(&mut merkle_manager, &state_entry_changes)
+                    .await
+                    .unwrap();
 
             assert!(state_db_writes.is_empty()); // No state db writes
 
@@ -1362,12 +1324,10 @@ mod tests {
             let mut merkle_manager = MerkleManager::new(merkle_db);
             let state_entry_changes = [(state_key.clone(), state_entry_change.clone())];
 
-            let state_db_writes = merkle_manager
-                .commit_dirty_state_cache_to_merkle_db_and_produce_state_db_write_set(
-                    &state_entry_changes,
-                )
-                .await
-                .unwrap();
+            let state_db_writes =
+                commit_state_entry_changes(&mut merkle_manager, &state_entry_changes)
+                    .await
+                    .unwrap();
 
             assert!(state_db_writes.is_empty()); // No state db writes
 
@@ -1505,12 +1465,10 @@ mod tests {
             let mut merkle_manager = MerkleManager::new(merkle_db);
             let state_entry_changes = [(state_key.clone(), state_entry_change.clone())];
 
-            let state_db_writes = merkle_manager
-                .commit_dirty_state_cache_to_merkle_db_and_produce_state_db_write_set(
-                    &state_entry_changes,
-                )
-                .await
-                .unwrap();
+            let state_db_writes =
+                commit_state_entry_changes(&mut merkle_manager, &state_entry_changes)
+                    .await
+                    .unwrap();
 
             assert!(state_db_writes.is_empty()); // No state db writes
 
@@ -1687,12 +1645,10 @@ mod tests {
             let (merkle_db, state_entry_changes) = setup_remove_two_adjacent_leaves().await;
             let mut merkle_manager = MerkleManager::new(merkle_db);
 
-            let state_db_writes = merkle_manager
-                .commit_dirty_state_cache_to_merkle_db_and_produce_state_db_write_set(
-                    &state_entry_changes,
-                )
-                .await
-                .unwrap();
+            let state_db_writes =
+                commit_state_entry_changes(&mut merkle_manager, &state_entry_changes)
+                    .await
+                    .unwrap();
 
             assert!(state_db_writes.is_empty()); // No state db writes
 
@@ -1976,12 +1932,10 @@ mod tests {
                 LeafNodeData::Embedded(lcp_node_data),
             );
 
-            let state_db_writes = merkle_manager
-                .commit_dirty_state_cache_to_merkle_db_and_produce_state_db_write_set(
-                    &state_entry_changes,
-                )
-                .await
-                .unwrap();
+            let state_db_writes =
+                commit_state_entry_changes(&mut merkle_manager, &state_entry_changes)
+                    .await
+                    .unwrap();
 
             assert!(state_db_writes.is_empty()); // No state db writes
 
@@ -2049,12 +2003,11 @@ mod tests {
         async fn test_add_of_key_with_leaf_returns_error() -> Result<(), Box<dyn Error>> {
             let (_temp_dir, mut merkle_manager) = new_merkle_manager();
             let state_key = create_state_key_from_path_prefix(merkle_path![1, 0]);
-            merkle_manager
-                .commit_dirty_state_cache_to_merkle_db_and_produce_state_db_write_set(&[(
-                    state_key.clone(),
-                    add_timeslot(1),
-                )])
-                .await?;
+            commit_state_entry_changes(
+                &mut merkle_manager,
+                &[(state_key.clone(), add_timeslot(1))],
+            )
+            .await?;
 
             // The DB holds the leaf of the key, so a second `Add` breaks the net change contract
             let prepare_result = merkle_manager
@@ -2098,12 +2051,11 @@ mod tests {
             let key_added_after_failure = create_state_key_from_path_prefix(merkle_path![0, 1]);
 
             let (_temp_dir, mut merkle_manager) = new_merkle_manager();
-            merkle_manager
-                .commit_dirty_state_cache_to_merkle_db_and_produce_state_db_write_set(&[(
-                    committed_key.clone(),
-                    add_timeslot(1),
-                )])
-                .await?;
+            commit_state_entry_changes(
+                &mut merkle_manager,
+                &[(committed_key.clone(), add_timeslot(1))],
+            )
+            .await?;
 
             // The first change is processed, then the removal of a key without a leaf fails the prepare
             let failed_prepare_result = merkle_manager
@@ -2117,22 +2069,20 @@ mod tests {
                 Err(StateMerkleError::MerklePathUnknownForStateKey(_))
             ));
 
-            merkle_manager
-                .commit_dirty_state_cache_to_merkle_db_and_produce_state_db_write_set(&[(
-                    key_added_after_failure.clone(),
-                    add_timeslot(3),
-                )])
-                .await?;
+            commit_state_entry_changes(
+                &mut merkle_manager,
+                &[(key_added_after_failure.clone(), add_timeslot(3))],
+            )
+            .await?;
 
             // The same two commits on a new DB, without the failed prepare in between
             let (_expected_temp_dir, mut expected_merkle_manager) = new_merkle_manager();
             for (state_key, slot) in [(committed_key, 1), (key_added_after_failure, 3)] {
-                expected_merkle_manager
-                    .commit_dirty_state_cache_to_merkle_db_and_produce_state_db_write_set(&[(
-                        state_key,
-                        add_timeslot(slot),
-                    )])
-                    .await?;
+                commit_state_entry_changes(
+                    &mut expected_merkle_manager,
+                    &[(state_key, add_timeslot(slot))],
+                )
+                .await?;
             }
 
             assert_eq!(

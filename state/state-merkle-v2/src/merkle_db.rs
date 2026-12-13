@@ -1,5 +1,5 @@
 use crate::{
-    merkle_change_set::{MerkleDBLeafPathsWrite, MerkleDBNodesWrite, MerkleDBWriteBatch},
+    merkle_change_set::{MerkleDBLeafPathsWrite, MerkleDBNodesWrite},
     types::{LeafNode, MerkleNode, MerklePath, StateMerkleError},
     utils::bits_encode_msb,
 };
@@ -7,10 +7,10 @@ use bitvec::vec::BitVec;
 use fr_common::{MerkleRoot, StateKey};
 use fr_db::{
     core::{
-        cached_db::{CachedDB, DBKey},
+        cached_db::{CacheItem, CachedDB, DBKey},
         core_db::CoreDB,
     },
-    ColumnFamily, Direction, IteratorMode,
+    ColumnFamily, Direction, IteratorMode, WriteBatch,
 };
 use std::sync::Arc;
 
@@ -33,14 +33,6 @@ impl MerkleDB {
             leaf_paths: CachedDB::new(core.clone(), leaf_paths_cf_name, leaf_paths_cache_size),
             root: MerkleRoot::default(),
         }
-    }
-
-    pub fn nodes_cf_handle(&self) -> Result<&ColumnFamily, StateMerkleError> {
-        Ok(self.nodes.cf_handle()?)
-    }
-
-    pub fn leaf_paths_cf_handle(&self) -> Result<&ColumnFamily, StateMerkleError> {
-        Ok(self.leaf_paths.cf_handle()?)
     }
 
     /// Finds the longest Merkle path in the `MerkleDB` that is a prefix of a given state key.
@@ -154,21 +146,40 @@ impl MerkleDB {
         Ok(())
     }
 
-    /// Commit write batches for node entries and leaf node entries into the MerkleDB.
+    /// Commits node writes and leaf path writes to the DB in one atomic write, then syncs both caches.
+    ///
+    /// `batch` may already hold writes to other column families of the same `CoreDB` (e.g. the `StateDB` writes of the same state commit). They are committed in the same write.
+    /// On an error nothing is written and both caches are unchanged.
     pub async fn commit_write_batch(
         &self,
-        batch: MerkleDBWriteBatch,
+        mut batch: WriteBatch,
         nodes_writes: &[MerkleDBNodesWrite],
         leaf_paths_writes: &[MerkleDBLeafPathsWrite],
     ) -> Result<(), StateMerkleError> {
-        self.nodes
-            .commit_write_batch_and_sync_cache(batch.nodes, nodes_writes)
-            .await?;
-        self.leaf_paths
-            .commit_write_batch_and_sync_cache(batch.leaf_paths, leaf_paths_writes)
-            .await?;
+        append_writes_to_write_batch(&mut batch, self.nodes.cf_handle()?, nodes_writes)?;
+        append_writes_to_write_batch(&mut batch, self.leaf_paths.cf_handle()?, leaf_paths_writes)?;
+        // `MerkleDB::new` builds `nodes` and `leaf_paths` on one `CoreDB`, so this write covers both
+        self.nodes.core.commit_write_batch(batch).await?;
+
+        self.nodes.sync_cache(nodes_writes);
+        self.leaf_paths.sync_cache(leaf_paths_writes);
         Ok(())
     }
+}
+
+/// Appends the writes of one column family to a write batch. A `None` value deletes the key.
+fn append_writes_to_write_batch<K: DBKey, V: CacheItem>(
+    batch: &mut WriteBatch,
+    cf_handle: &ColumnFamily,
+    writes: &[(K, Option<V>)],
+) -> Result<(), StateMerkleError> {
+    for (key, value) in writes {
+        match value {
+            Some(value) => batch.put_cf(cf_handle, key.as_db_key(), value.clone().into_db_value()?),
+            None => batch.delete_cf(cf_handle, key.as_db_key()),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

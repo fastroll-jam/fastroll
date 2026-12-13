@@ -117,8 +117,9 @@ impl CoreDB {
         Ok(())
     }
 
-    /// Commits write items in the `WriteBatch` into the DB.
-    pub(crate) async fn commit_write_batch(&self, batch: WriteBatch) -> Result<(), CoreDBError> {
+    /// Commits every write of the `WriteBatch` to the DB in one atomic write.
+    /// The batch may hold writes of several column families. RocksDB applies all of them or none, also when the process dies during the write.
+    pub async fn commit_write_batch(&self, batch: WriteBatch) -> Result<(), CoreDBError> {
         let db = self.db.clone();
         tokio::task::spawn_blocking(move || -> Result<(), CoreDBError> {
             let write_opts = WriteOptions::default();
