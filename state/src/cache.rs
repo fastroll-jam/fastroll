@@ -18,17 +18,17 @@ pub enum StateMut {
     Remove,
 }
 
-/// Change of a state entry since the last commit, which a commit writes to the DB and the Merkle trie.
+/// Net change of a state entry against the DB since the last commit, which a commit writes to the DB and the Merkle trie.
 ///
-/// The variant is the mutation that an STF requested last, except that an added entry stays `Add` when it is updated before the commit.
-/// It is not the net change against the DB (e.g. an entry removed and added again since the last commit is `Add`).
+/// `StateCache` derives the variant from the value in the DB and the posterior value, whatever mutations an STF requested in between (e.g. an entry removed and added again since the last commit is `Update`).
+/// An entry added and then removed since the last commit has no change, so a commit does not see its key.
 #[derive(Debug, Clone)]
 pub enum StateEntryChange {
-    /// The entry is added with this posterior value.
+    /// The DB holds no value for the key, and the commit adds this posterior value.
     Add(Arc<StateEntryType>),
-    /// The entry is updated to this posterior value.
+    /// The DB holds a value for the key, and the commit replaces it with this posterior value.
     Update(Arc<StateEntryType>),
-    /// The entry is removed, so it has no posterior value.
+    /// The DB holds a value for the key, and the commit removes it.
     Remove,
 }
 
@@ -42,15 +42,45 @@ impl StateEntryChange {
     }
 }
 
-/// Dirty entry of `StateCache`, which pairs the change of a state entry since the last commit with its value in the DB.
-/// It stays until a commit or a rollback.
+/// Dirty entry of `StateCache`, which pairs the value of a state entry in the DB with its net change since the last commit.
+/// It stays until a commit or a rollback, or until a mutation leaves the key with no change against the DB.
+///
+/// Code outside this module builds an entry only through the constructors, so the change is `Add` exactly when `clean_snapshot` is `None`.
+/// `StateManager` supplies the value in the DB as `clean_snapshot`.
 #[derive(Debug, Clone)]
 pub(crate) struct DirtyEntry {
     /// Value of the entry in the DB, which is the prior state until the next commit.
     /// `None` when the DB holds no value for the key (e.g. an entry added since the last commit).
-    pub(crate) clean_snapshot: Option<Arc<StateEntryType>>,
-    /// Change since the last commit, which holds the posterior value.
-    pub(crate) change: StateEntryChange,
+    clean_snapshot: Option<Arc<StateEntryType>>,
+    /// Net change against `clean_snapshot`, which holds the posterior value.
+    change: StateEntryChange,
+}
+
+impl DirtyEntry {
+    /// Creates the dirty entry of a key that has a posterior value.
+    /// The change is `Add` when the DB holds no value for the key, and `Update` otherwise.
+    pub(crate) fn with_posterior_value(
+        clean_snapshot: Option<Arc<StateEntryType>>,
+        posterior_value: Arc<StateEntryType>,
+    ) -> Self {
+        let change = if clean_snapshot.is_some() {
+            StateEntryChange::Update(posterior_value)
+        } else {
+            StateEntryChange::Add(posterior_value)
+        };
+        Self {
+            clean_snapshot,
+            change,
+        }
+    }
+
+    /// Creates the dirty entry of a key that has no posterior value, from the value in the DB that the commit removes.
+    pub(crate) fn removed(clean_snapshot: Arc<StateEntryType>) -> Self {
+        Self {
+            clean_snapshot: Some(clean_snapshot),
+            change: StateEntryChange::Remove,
+        }
+    }
 }
 
 /// Result of reading the prior or the posterior value of a key from `StateCache`.
@@ -68,7 +98,7 @@ pub(crate) enum StateCacheRead {
 /// State entries cached by `StateManager`, shared by the STFs of a block.
 ///
 /// Clean entries hold values in the DB and are evicted by the cache policy.
-/// Dirty entries hold changes since the last commit and stay until a commit or a rollback.
+/// Dirty entries hold net changes against the DB since the last commit and stay until a commit or a rollback, or until a mutation leaves the key with no change.
 pub struct StateCache {
     /// Values in the DB, bounded by the max capacity.
     clean_entries: Cache<StateKey, Arc<StateEntryType>>,
@@ -140,12 +170,14 @@ impl StateCache {
     }
 
     /// Inserts a dirty entry, replacing the dirty entry of the key if any.
+    /// The caller must have read the `clean_snapshot` of `dirty_entry` from the DB, as the test-only `Raw` helpers of `StateManager` do.
     pub(crate) fn insert_dirty_entry(&self, key: StateKey, dirty_entry: DirtyEntry) {
         self.dirty_entries_guard().insert(key, dirty_entry);
     }
 
-    /// Stores `value` as the dirty `Add` entry of a key that has no posterior value.
-    /// Keeps the `clean_snapshot` of an entry removed since the last commit. Without a dirty entry the DB holds no value for the key, so the `clean_snapshot` is `None`.
+    /// Stores `value` as the posterior value of a key that has none.
+    /// The change is `Update` for an entry removed since the last commit, whose `clean_snapshot` it keeps, and `Add` otherwise.
+    /// Without a dirty entry the DB holds no value for the key, because `StateManager` adds only a key that has no posterior value.
     pub(crate) fn add_entry(&self, key: StateKey, value: StateEntryType) {
         let mut dirty_entries = self.dirty_entries_guard();
         let clean_snapshot = dirty_entries
@@ -153,10 +185,7 @@ impl StateCache {
             .and_then(|dirty_entry| dirty_entry.clean_snapshot.clone());
         dirty_entries.insert(
             key,
-            DirtyEntry {
-                clean_snapshot,
-                change: StateEntryChange::Add(Arc::new(value)),
-            },
+            DirtyEntry::with_posterior_value(clean_snapshot, Arc::new(value)),
         );
     }
 
@@ -166,9 +195,13 @@ impl StateCache {
         self.clean_entries.invalidate_all();
     }
 
-    /// Applies a state mutation to the posterior value of the key and stores the result as its dirty entry.
+    /// Applies a state mutation to the posterior value of the key and stores its net change against the DB as the dirty entry.
     /// `value_in_db` is the value in the DB, which the mutation starts from when the key has no dirty entry.
+    /// Removing an entry added since the last commit drops its dirty entry, because the DB holds no value to remove.
     /// Fails with `StateKeyNotInitialized` when the entry was removed since the last commit.
+    ///
+    /// Assumes that no other task mutates the key between the read of `value_in_db` and this call, as the STFs of a block write disjoint keys.
+    /// Parallel mutations of one key may lose an update, or store a `clean_snapshot` that the DB does not hold (e.g. a value read from a dirty entry that another task dropped).
     pub(crate) fn with_mut_entry<T, F, E>(
         &self,
         state_key: &StateKey,
@@ -183,15 +216,11 @@ impl StateCache {
     {
         // The closure runs outside the lock, on a copy of the dirty entry
         let dirty_entry = self.dirty_entries_guard().get(state_key).cloned();
-        let (clean_snapshot, mut value, is_added) = match dirty_entry {
+        let (clean_snapshot, mut value) = match dirty_entry {
             Some(DirtyEntry {
                 clean_snapshot,
-                change: StateEntryChange::Add(value),
-            }) => (clean_snapshot, value, true),
-            Some(DirtyEntry {
-                clean_snapshot,
-                change: StateEntryChange::Update(value),
-            }) => (clean_snapshot, value, false),
+                change: StateEntryChange::Add(value) | StateEntryChange::Update(value),
+            }) => (clean_snapshot, value),
             Some(DirtyEntry {
                 change: StateEntryChange::Remove,
                 ..
@@ -202,7 +231,7 @@ impl StateCache {
             }
             None => {
                 let value = Arc::new(value_in_db.into_entry_type());
-                (Some(value.clone()), value, false)
+                (Some(value.clone()), value)
             }
         };
 
@@ -210,23 +239,26 @@ impl StateCache {
             .ok_or(StateManagerError::UnexpectedEntryType)?;
         f(value_mut)?; // Call the closure to apply the state mutation
 
-        let change = match state_mut {
-            StateMut::Remove => StateEntryChange::Remove,
-            StateMut::Update if !is_added => StateEntryChange::Update(value),
-            // An added entry stays `Add` when it is updated, so that the commit adds it to the DB
-            StateMut::Add | StateMut::Update => StateEntryChange::Add(value),
-        };
-        self.dirty_entries_guard().insert(
-            state_key.clone(),
-            DirtyEntry {
-                clean_snapshot,
-                change,
-            },
-        );
+        let mut dirty_entries = self.dirty_entries_guard();
+        match (state_mut, clean_snapshot) {
+            (StateMut::Add | StateMut::Update, clean_snapshot) => {
+                dirty_entries.insert(
+                    state_key.clone(),
+                    DirtyEntry::with_posterior_value(clean_snapshot, value),
+                );
+            }
+            (StateMut::Remove, Some(clean_snapshot)) => {
+                dirty_entries.insert(state_key.clone(), DirtyEntry::removed(clean_snapshot));
+            }
+            // The entry was added since the last commit, so the key has no change against the DB
+            (StateMut::Remove, None) => {
+                dirty_entries.remove(state_key);
+            }
+        }
         Ok(())
     }
 
-    /// Collects the change of every dirty entry, which is the input of a commit.
+    /// Collects the net change of every dirty entry against the DB, which is the input of a commit.
     pub(crate) fn collect_state_entry_changes(&self) -> Vec<(StateKey, StateEntryChange)> {
         self.dirty_entries_guard()
             .iter()
@@ -341,10 +373,7 @@ mod tests {
         // A write marks the entry dirty while a parallel read is loading the prior value from the DB
         cache.insert_dirty_entry(
             key.clone(),
-            DirtyEntry {
-                clean_snapshot: Some(Arc::new(raw_entry(0))),
-                change: StateEntryChange::Update(Arc::new(raw_entry(1))),
-            },
+            DirtyEntry::with_posterior_value(Some(Arc::new(raw_entry(0))), Arc::new(raw_entry(1))),
         );
         cache.insert_clean_entry_unless_dirty(key.clone(), raw_entry(0));
 
@@ -361,34 +390,28 @@ mod tests {
     fn test_rollback_reverts_entry_in_db_and_evicts_entry_absent_from_db(
     ) -> Result<(), Box<dyn Error>> {
         let cache = StateCache::new(16);
-        // A committed entry removed and then added again since the last commit
-        let readded_key = StateKey::new([1u8; STATE_KEY_SIZE]);
+        // A committed entry updated since the last commit
+        let updated_key = StateKey::new([1u8; STATE_KEY_SIZE]);
         cache.insert_dirty_entry(
-            readded_key.clone(),
-            DirtyEntry {
-                clean_snapshot: Some(Arc::new(raw_entry(1))),
-                change: StateEntryChange::Add(Arc::new(raw_entry(2))),
-            },
+            updated_key.clone(),
+            DirtyEntry::with_posterior_value(Some(Arc::new(raw_entry(1))), Arc::new(raw_entry(2))),
         );
-        // An entry added and then removed since the last commit
-        let removed_key = StateKey::new([2u8; STATE_KEY_SIZE]);
+        // An entry added since the last commit
+        let added_key = StateKey::new([2u8; STATE_KEY_SIZE]);
         cache.insert_dirty_entry(
-            removed_key.clone(),
-            DirtyEntry {
-                clean_snapshot: None,
-                change: StateEntryChange::Remove,
-            },
+            added_key.clone(),
+            DirtyEntry::with_posterior_value(None, Arc::new(raw_entry(3))),
         );
 
         cache.rollback_dirty_cache();
 
         assert_eq!(
-            raw_octets(cache.get_posterior_value(&readded_key)),
+            raw_octets(cache.get_posterior_value(&updated_key)),
             Some(vec![1])
         );
         // `NotCached` rather than `Absent` shows that the dirty entry is gone too
         assert!(matches!(
-            cache.get_posterior_value(&removed_key),
+            cache.get_posterior_value(&added_key),
             StateCacheRead::NotCached
         ));
         assert!(cache.collect_state_entry_changes().is_empty());
@@ -413,10 +436,7 @@ mod tests {
         let dirty_key = state_key(u32::MAX);
         cache.insert_dirty_entry(
             dirty_key.clone(),
-            DirtyEntry {
-                clean_snapshot: None,
-                change: StateEntryChange::Add(Arc::new(raw_entry(1))),
-            },
+            DirtyEntry::with_posterior_value(None, Arc::new(raw_entry(1))),
         );
         // Clean entries read more often than the ones before them take their place
         for index in capacity as u32..4 * capacity as u32 {
@@ -470,10 +490,7 @@ mod tests {
         let key = StateKey::new([6u8; STATE_KEY_SIZE]);
         cache.insert_dirty_entry(
             key.clone(),
-            DirtyEntry {
-                clean_snapshot: Some(Arc::new(StateEntryType::Timeslot(Timeslot::new(1)))),
-                change: StateEntryChange::Remove,
-            },
+            DirtyEntry::removed(Arc::new(StateEntryType::Timeslot(Timeslot::new(1)))),
         );
 
         let mut is_closure_called = false;
@@ -522,26 +539,69 @@ mod tests {
     }
 
     #[test]
+    fn test_add_entry_after_remove_is_update_against_db() -> Result<(), Box<dyn Error>> {
+        let cache = StateCache::new(16);
+        let key = StateKey::new([9u8; STATE_KEY_SIZE]);
+        // The DB holds the entry, which is removed and then added again since the last commit
+        cache.with_mut_entry(&key, Timeslot::new(1), StateMut::Remove, |_| {
+            Ok::<(), StateManagerError>(())
+        })?;
+        cache.add_entry(key.clone(), StateEntryType::Timeslot(Timeslot::new(2)));
+
+        assert_eq!(
+            timeslot(cache.get_posterior_value(&key)),
+            Some(Timeslot::new(2))
+        );
+        assert_eq!(
+            timeslot(cache.get_prior_value(&key)),
+            Some(Timeslot::new(1))
+        );
+        assert!(matches!(
+            cache.collect_state_entry_changes().as_slice(),
+            [(_, StateEntryChange::Update(_))]
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_with_mut_entry_drops_dirty_entry_on_remove_of_added_entry() -> Result<(), Box<dyn Error>>
+    {
+        let cache = StateCache::new(16);
+        let key = StateKey::new([10u8; STATE_KEY_SIZE]);
+        cache.add_entry(key.clone(), StateEntryType::Timeslot(Timeslot::new(1)));
+
+        // The key holds a dirty entry, so `value_in_db` is not used
+        cache.with_mut_entry(&key, Timeslot::new(9), StateMut::Remove, |_| {
+            Ok::<(), StateManagerError>(())
+        })?;
+
+        assert!(cache.collect_state_entry_changes().is_empty());
+        // `NotCached` rather than `Absent` shows that the dirty entry is gone, so no commit or rollback has to clear it
+        assert!(matches!(
+            cache.get_posterior_value(&key),
+            StateCacheRead::NotCached
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn test_direct_commit_replaces_clean_entries_of_dirty_keys() -> Result<(), Box<dyn Error>> {
         let cache = StateCache::new(16);
         let updated_key = StateKey::new([4u8; STATE_KEY_SIZE]);
         let removed_key = StateKey::new([5u8; STATE_KEY_SIZE]);
         // Both keys hold a clean entry read from the DB and a dirty entry
-        for (key, change) in [
+        for (key, dirty_entry) in [
             (
                 &updated_key,
-                StateEntryChange::Update(Arc::new(raw_entry(2))),
+                DirtyEntry::with_posterior_value(
+                    Some(Arc::new(raw_entry(1))),
+                    Arc::new(raw_entry(2)),
+                ),
             ),
-            (&removed_key, StateEntryChange::Remove),
+            (&removed_key, DirtyEntry::removed(Arc::new(raw_entry(1)))),
         ] {
             cache.insert_clean_entry_unless_dirty(key.clone(), raw_entry(1));
-            cache.insert_dirty_entry(
-                key.clone(),
-                DirtyEntry {
-                    clean_snapshot: Some(Arc::new(raw_entry(1))),
-                    change,
-                },
-            );
+            cache.insert_dirty_entry(key.clone(), dirty_entry);
         }
 
         cache.apply_direct_commit(&cache.collect_state_entry_changes());
