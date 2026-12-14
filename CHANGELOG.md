@@ -18,6 +18,7 @@ Notable changes to FastRoll, per release. The format is based on [Keep a Changel
 
 - Keep uncommitted state changes apart from the bounded state cache, whose eviction could drop a change from later reads and from the commit, or fail a state update with `CacheEntryNotFound`
 - Discard the Merkle trie writes of a state commit that fails midway, which the next commit could merge into its own writes and state root
+- Write the Merkle trie nodes, the leaf paths and the state values of a state commit in one atomic DB write, so that a failed write or a crash between them no longer leaves the trie, the state values and the caches out of step
 
 ## [0.3.2] - 2026-12-09
 

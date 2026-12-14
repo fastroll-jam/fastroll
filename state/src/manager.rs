@@ -23,7 +23,7 @@ use crate::{
 use async_trait::async_trait;
 use fr_codec::prelude::*;
 use fr_common::{
-    CodeHash, Hash32, LookupsKey, MerkleRoot, Octets, PreimagesKey, ServiceId, StateHash, StateKey,
+    CodeHash, Hash32, LookupsKey, MerkleRoot, Octets, PreimagesKey, ServiceId, StateKey,
     StorageKey, TimeslotIndex,
 };
 use fr_config::StorageConfig;
@@ -238,6 +238,9 @@ impl StateManager {
         )
     }
 
+    /// Creates a `StateManager` and spawns the Merkle actor that owns `merkle_db`.
+    ///
+    /// `state_db` and `merkle_db` must be column families of the same `CoreDB`. A state commit writes both in one write batch, which is the only way to keep them in step.
     pub fn new(state_db: StateDB, merkle_db: MerkleDB, cache: StateCache) -> Self {
         // Open a mpsc channel to be used for communication between StateManager and MerkleActor.
         const CHANNEL_SIZE: usize = 10;
@@ -770,33 +773,13 @@ impl StateManager {
         }
     }
 
-    /// Applies state commitment of the dirty cache entries that the given `StateCommitArtifact`
-    /// represents by consuming DB write sets within it.
+    /// Applies the state commit of a staged block by writing the DB write set of its `StateCommitArtifact` to `MerkleDB` and `StateDB` in one atomic DB write.
+    /// An error before or in the write leaves the DB and every cache unchanged, so the same artifact can be applied again.
     pub async fn apply_dirty_cache_commit(
         &self,
         artifact: &StateCommitArtifact,
     ) -> Result<(), StateManagerError> {
-        // Prepare StateDB write batch
-        let state_db_write_set = &artifact
-            .db_write_set_with_root
-            .db_write_set
-            .state_db_write_set;
-
-        let mut state_db_write_batch = WriteBatch::default();
-        let mut state_writes = Vec::with_capacity(state_db_write_set.len());
-        let state_db_cf = self.state_db.cf_handle()?;
-        for (k, v) in state_db_write_set {
-            state_writes.push((k.clone(), Some(v.clone())));
-            state_db_write_batch.put_cf(state_db_cf, k.as_db_key(), v.clone().into_db_value()?);
-        }
-
-        // Commit to the MerkleDB
-        self.merkle_manager
-            .apply_dirty_cache_commit(artifact.db_write_set_with_root.clone())
-            .await?;
-
-        // Commit to the StateDB
-        self.commit_to_state_db(state_db_write_batch, &state_writes)
+        self.commit_prepared_db_write_set(artifact.db_write_set_with_root.clone())
             .await?;
 
         // Sync up the state cache with the global state.
@@ -806,8 +789,9 @@ impl StateManager {
         Ok(())
     }
 
-    /// Collects the state entry changes after a state transition and commits them into `MerkleDB` and `StateDB` in one synchronous batch write.
+    /// Collects the state entry changes after a state transition and commits them into `MerkleDB` and `StateDB` in one atomic DB write.
     /// After the commit, added and updated values become clean entries and the dirty entries are cleared.
+    /// An error before or in the write leaves the DB unchanged and the dirty entries in place, so the caller rolls them back.
     #[instrument(level = "debug", skip(self), name = "commit_cache")]
     pub async fn commit_dirty_cache(&self) -> Result<(), StateManagerError> {
         let state_entry_changes = self.cache.collect_state_entry_changes();
@@ -819,22 +803,15 @@ impl StateManager {
             return Ok(());
         }
 
-        // Commit to MerkleDB and take the produced write set for the StateDB
-        let state_db_writes = self
+        // `None` means that the changes leave the Merkle trie unchanged, so there is nothing to write
+        if let Some(db_write_set_with_root) = self
             .merkle_manager
-            .commit_dirty_cache(state_entry_changes.clone())
-            .await?;
-
-        // Commit to the StateDB
-        let mut state_db_write_batch = WriteBatch::default();
-        let mut state_writes = Vec::with_capacity(state_db_writes.len());
-        let state_db_cf = self.state_db.cf_handle()?;
-        for (k, v) in state_db_writes {
-            state_writes.push((k.clone(), Some(v.clone())));
-            state_db_write_batch.put_cf(state_db_cf, k.as_db_key(), v.into_db_value()?);
+            .prepare_dirty_cache_commit(state_entry_changes.clone())
+            .await?
+        {
+            self.commit_prepared_db_write_set(db_write_set_with_root)
+                .await?;
         }
-        self.commit_to_state_db(state_db_write_batch, &state_writes)
-            .await?;
 
         // Sync up the state cache with the global state.
         self.cache.apply_direct_commit(&state_entry_changes);
@@ -842,14 +819,30 @@ impl StateManager {
         Ok(())
     }
 
-    async fn commit_to_state_db(
+    /// Writes a prepared DB write set to `StateDB` and `MerkleDB` in one atomic DB write, then syncs the `StateDB` cache.
+    ///
+    /// The Merkle actor makes the write, because it owns the `MerkleDB` caches and the Merkle root, which must change right after the write and only then.
+    /// An error before or in the write leaves the DB and every cache unchanged.
+    async fn commit_prepared_db_write_set(
         &self,
-        batch: WriteBatch,
-        state_writes: &[(StateHash, Option<Vec<u8>>)],
+        db_write_set_with_root: DBWriteSetWithRoot,
     ) -> Result<(), StateManagerError> {
-        self.state_db
-            .commit_write_batch_and_sync_cache(batch, state_writes)
+        let state_db_write_set = &db_write_set_with_root.db_write_set.state_db_write_set;
+
+        // The `StateDB` writes go in first, and the Merkle actor adds the `MerkleDB` writes
+        let mut state_commit_write_batch = WriteBatch::default();
+        let mut state_db_writes = Vec::with_capacity(state_db_write_set.len());
+        let state_db_cf = self.state_db.cf_handle()?;
+        for (k, v) in state_db_write_set {
+            state_db_writes.push((k.clone(), Some(v.clone())));
+            state_commit_write_batch.put_cf(state_db_cf, k.as_db_key(), v.clone().into_db_value()?);
+        }
+
+        self.merkle_manager
+            .apply_dirty_cache_commit(db_write_set_with_root, state_commit_write_batch)
             .await?;
+
+        self.state_db.sync_cache(&state_db_writes);
         Ok(())
     }
 

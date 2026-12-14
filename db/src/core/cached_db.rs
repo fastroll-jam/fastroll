@@ -152,13 +152,20 @@ where
         Ok(())
     }
 
+    /// Commits a write batch of this column family, then syncs the cache with `writes`, which must list the writes of the batch.
     pub async fn commit_write_batch_and_sync_cache(
         &self,
         batch: WriteBatch,
         writes: &[(K, Option<V>)],
     ) -> Result<(), CachedDBError> {
         self.core.commit_write_batch(batch).await?;
+        self.sync_cache(writes);
+        Ok(())
+    }
 
+    /// Syncs the cache with writes that the DB already holds. A `None` value is a deleted key.
+    /// Call it only after the write succeeded (e.g. after a `CoreDB::commit_write_batch` over several column families), so that the cache never runs ahead of the DB.
+    pub fn sync_cache(&self, writes: &[(K, Option<V>)]) {
         for (key, val) in writes {
             match val {
                 Some(val) => {
@@ -167,7 +174,5 @@ where
                 None => self.cache.invalidate(key),
             }
         }
-
-        Ok(())
     }
 }

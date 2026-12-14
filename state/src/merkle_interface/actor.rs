@@ -5,10 +5,8 @@ use crate::{
     merkle_interface::manager::{DBWriteSetWithRoot, MerkleManager},
 };
 use fr_common::{MerkleRoot, StateKey};
-use fr_state_merkle_v2::{
-    merkle_change_set::StateDBWrite,
-    types::{LeafNodeData, StateMerkleError},
-};
+use fr_db::WriteBatch;
+use fr_state_merkle_v2::types::{LeafNodeData, StateMerkleError};
 use tokio::sync::{mpsc, oneshot};
 
 pub(crate) enum MerkleCommand {
@@ -19,20 +17,16 @@ pub(crate) enum MerkleCommand {
         state_key: StateKey,
         resp: oneshot::Sender<Result<Option<LeafNodeData>, StateMerkleError>>,
     },
-    /// Processes and commits the provided state entry changes directly into the `MerkleDB`.
-    /// Equivalent to combination of `PrepareDirtyCacheCommit` & `ApplyDirtyCacheCommit`
-    CommitDirtyCache {
-        state_entry_changes: Vec<(StateKey, StateEntryChange)>,
-        resp: oneshot::Sender<Result<Vec<StateDBWrite>, StateMerkleError>>,
-    },
     /// Prepares `DBWriteSetWithRoot` by processing the provided state entry changes.
     PrepareDirtyCacheCommit {
         state_entry_changes: Vec<(StateKey, StateEntryChange)>,
         resp: oneshot::Sender<Result<Option<DBWriteSetWithRoot>, StateMerkleError>>,
     },
-    /// Commits the prepared `DBWriteSetWithRoot` into the `MerkleDB`.
+    /// Commits the prepared `DBWriteSetWithRoot` into the `MerkleDB`, in one atomic DB write with the writes that `state_commit_write_batch` already holds.
     ApplyDirtyCacheCommit {
         prepared: DBWriteSetWithRoot,
+        /// Holds the `StateDB` writes of the same commit, which must reach the DB together with the `MerkleDB` writes.
+        state_commit_write_batch: WriteBatch,
         resp: oneshot::Sender<Result<(), StateMerkleError>>,
     },
 }
@@ -68,24 +62,6 @@ impl MerkleManagerHandle {
             .map_err(|_| StateManagerError::MerkleActorClosed)??)
     }
 
-    pub(crate) async fn commit_dirty_cache(
-        &self,
-        state_entry_changes: Vec<(StateKey, StateEntryChange)>,
-    ) -> Result<Vec<StateDBWrite>, StateManagerError> {
-        let (resp, recv) = oneshot::channel();
-        let command = MerkleCommand::CommitDirtyCache {
-            state_entry_changes,
-            resp,
-        };
-        self.sender
-            .send(command)
-            .await
-            .map_err(|_| StateManagerError::MerkleActorClosed)?;
-        Ok(recv
-            .await
-            .map_err(|_| StateManagerError::MerkleActorClosed)??)
-    }
-
     pub(crate) async fn prepare_dirty_cache_commit(
         &self,
         state_entry_changes: Vec<(StateKey, StateEntryChange)>,
@@ -107,9 +83,14 @@ impl MerkleManagerHandle {
     pub(crate) async fn apply_dirty_cache_commit(
         &self,
         prepared: DBWriteSetWithRoot,
+        state_commit_write_batch: WriteBatch,
     ) -> Result<(), StateManagerError> {
         let (resp, recv) = oneshot::channel();
-        let command = MerkleCommand::ApplyDirtyCacheCommit { prepared, resp };
+        let command = MerkleCommand::ApplyDirtyCacheCommit {
+            prepared,
+            state_commit_write_batch,
+            resp,
+        };
         self.sender
             .send(command)
             .await
@@ -142,18 +123,6 @@ impl MerkleActor {
                     let retrieval_result = self.manager.retrieve(&state_key).await;
                     let _ = resp.send(retrieval_result);
                 }
-                MerkleCommand::CommitDirtyCache {
-                    state_entry_changes,
-                    resp,
-                } => {
-                    let commit_result = self
-                        .manager
-                        .commit_dirty_state_cache_to_merkle_db_and_produce_state_db_write_set(
-                            &state_entry_changes,
-                        )
-                        .await;
-                    let _ = resp.send(commit_result);
-                }
                 MerkleCommand::PrepareDirtyCacheCommit {
                     state_entry_changes,
                     resp,
@@ -164,8 +133,15 @@ impl MerkleActor {
                         .await;
                     let _ = resp.send(prepare_result);
                 }
-                MerkleCommand::ApplyDirtyCacheCommit { prepared, resp } => {
-                    let apply_result = self.manager.apply_dirty_cache_commit(prepared).await;
+                MerkleCommand::ApplyDirtyCacheCommit {
+                    prepared,
+                    state_commit_write_batch,
+                    resp,
+                } => {
+                    let apply_result = self
+                        .manager
+                        .apply_dirty_cache_commit(prepared, state_commit_write_batch)
+                        .await;
                     let _ = resp.send(apply_result);
                 }
             }
