@@ -21,6 +21,7 @@ Notable changes to FastRoll, per release. The format is based on [Keep a Changel
 - Write the Merkle trie nodes, the leaf paths and the state values of a state commit in one atomic DB write, so that a failed write or a crash between them no longer leaves the trie, the state values and the caches out of step
 - Fail a state commit when RocksDB reports an error while the Merkle trie is scanned for the position of a new entry, instead of placing its leaf by the partial scan, which could replace an existing subtree and commit a wrong state root
 - Fail a DB read when RocksDB reports a read error or the column family is missing, instead of reading the entry as absent, which could drop a Merkle node or a state value from a state commit and commit a wrong state root
+- Log a panic of the Merkle actor and carry its message in the `MerkleActorClosed` error of every later state commit and Merkle read, which before failed without a cause
 
 ## [0.3.2] - 2026-12-09
 

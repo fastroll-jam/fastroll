@@ -2,7 +2,7 @@ use crate::{
     cache::{DirtyEntry, StateCache, StateCacheRead, StateEntryChange, StateMut},
     error::StateManagerError,
     merkle_interface::{
-        actor::{MerkleActor, MerkleCommand, MerkleManagerHandle},
+        actor::MerkleManagerHandle,
         manager::{DBWriteSetWithRoot, MerkleManager},
     },
     provider::HostStateProvider,
@@ -42,7 +42,6 @@ use fr_db::{
 };
 use fr_state_merkle_v2::{merkle_db::MerkleDB, types::LeafNodeData};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use tokio::sync::mpsc;
 use tracing::{debug_span, instrument};
 
 /// Artifact of a staged block's state commitment, which holds the DB write set, the new state root and the state entry changes.
@@ -241,20 +240,12 @@ impl StateManager {
     /// Creates a `StateManager` and spawns the Merkle actor that owns `merkle_db`.
     ///
     /// `state_db` and `merkle_db` must be column families of the same `CoreDB`. A state commit writes both in one write batch, which is the only way to keep them in step.
+    /// A panic of the Merkle actor is logged, and every later Merkle request (e.g. a state commit) fails with `MerkleActorClosed` that carries the panic message. Only a new `StateManager` has a working actor again.
     pub fn new(state_db: StateDB, merkle_db: MerkleDB, cache: StateCache) -> Self {
-        // Open a mpsc channel to be used for communication between StateManager and MerkleActor.
-        const CHANNEL_SIZE: usize = 10;
-        let (merkle_mpsc_send, merkle_mpsc_recv) = mpsc::channel::<MerkleCommand>(CHANNEL_SIZE);
-        let merkle_actor = MerkleActor::new(MerkleManager::new(merkle_db), merkle_mpsc_recv);
-
-        tokio::spawn(merkle_actor.run());
-
         Self {
             state_db,
             cache,
-            merkle_manager: MerkleManagerHandle {
-                sender: merkle_mpsc_send,
-            },
+            merkle_manager: MerkleManagerHandle::spawn(MerkleManager::new(merkle_db)),
             ring_cache: RwLock::new(RingCache::default()),
             last_staging_set_transition_context: RwLock::new(
                 LastStagingSetTransitionContext::default(),
