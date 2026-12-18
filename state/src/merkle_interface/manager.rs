@@ -395,10 +395,12 @@ impl MerkleManager {
                     StateMerkleError::MerklePathUnknownForStateKey(format!("{state_key}")),
                 )?;
                 // Find sibling of the leaf node to be removed
-                // Sibling of a leaf node always exists unless the leaf node is the only node in the trie
-                let sibling_path = leaf_path
-                    .sibling()
-                    .ok_or(StateMerkleError::MerkleTrieNotInitialized)?;
+                let Some(sibling_path) = leaf_path.sibling() else {
+                    // The only leaf of the trie sits at the root and has no sibling, so its removal leaves the empty trie
+                    self.insert_leaf_removal(state_key, leaf_path);
+                    return Ok(());
+                };
+                // Sibling of a leaf node below the root always exists
                 let sibling = self
                     .get_node(&sibling_path)
                     .await?
@@ -407,13 +409,8 @@ impl MerkleManager {
                 match sibling {
                     MerkleNode::Branch(_) => {
                         // Remove case 1. Sibling of the removing leaf is branch.
-                        // Simply mark the leaf node as removed in the `MerkleChangeSet`.
-                        self.merkle_change_set.extend_affected_paths(&leaf_path);
-                        self.merkle_change_set.insert_node(leaf_path, None);
-
-                        // Mark the (state key -> leaf path) pair as removed in the `MerkleChangeSet`
-                        self.merkle_change_set
-                            .insert_leaf_path(state_key.clone(), None);
+                        // Simply mark the leaf node and its (state key -> leaf path) pair as removed in the `MerkleChangeSet`.
+                        self.insert_leaf_removal(state_key, leaf_path);
                     }
                     MerkleNode::Leaf(leaf) => {
                         // Remove case 2. Sibling of the removing leaf is leaf.
@@ -467,12 +464,8 @@ impl MerkleManager {
                             }
                         }
 
-                        // Mark the original leaf for removal
-                        self.merkle_change_set.extend_affected_paths(&leaf_path);
-                        self.merkle_change_set.insert_node(leaf_path, None);
-                        // Mark the removed node's (state key -> leaf path) pair as removed in the `MerkleChangeSet`
-                        self.merkle_change_set
-                            .insert_leaf_path(state_key.clone(), None);
+                        // Mark the original leaf and its (state key -> leaf path) pair for removal
+                        self.insert_leaf_removal(state_key, leaf_path);
 
                         // Mark the sibling at its original path for removal
                         self.merkle_change_set
@@ -499,6 +492,14 @@ impl MerkleManager {
             }
         }
         Ok(())
+    }
+
+    /// Marks the leaf of `state_key` at `leaf_path` and its (state key -> leaf path) pair as removed in the `MerkleChangeSet`.
+    fn insert_leaf_removal(&mut self, state_key: &StateKey, leaf_path: MerklePath) {
+        self.merkle_change_set.extend_affected_paths(&leaf_path);
+        self.merkle_change_set.insert_node(leaf_path, None);
+        self.merkle_change_set
+            .insert_leaf_path(state_key.clone(), None);
     }
 
     async fn insert_state_entry_changes_as_leaf_writes(
@@ -606,12 +607,15 @@ impl MerkleManager {
         }
 
         // Get the new merkle root with an empty MerklePath as key
-        let new_merkle_root = self
+        let new_merkle_root = match self
             .merkle_change_set
             .get_node(&MerklePath::root())
             .ok_or(StateMerkleError::MissingAffectedMerkleRoot)?
-            .ok_or(StateMerkleError::RemovingMerkleRoot)?
-            .hash()?;
+        {
+            Some(root_node) => root_node.hash()?,
+            // The removal of the last leaf leaves the empty trie, whose root is the zero hash (GP "State Merklization")
+            None => MerkleRoot::default(),
+        };
 
         Ok(Some(new_merkle_root))
     }
@@ -818,6 +822,15 @@ mod tests {
                 .apply_dirty_cache_commit(prepared, WriteBatch::default())
                 .await?;
             Ok(state_db_write_set)
+        }
+
+        /// Returns the Merkle root of a new DB after one commit of the state entry changes.
+        async fn merkle_root_of_new_db_after_commit(
+            state_entry_changes: &[(StateKey, StateEntryChange)],
+        ) -> Result<MerkleRoot, StateMerkleError> {
+            let (_temp_dir, mut merkle_manager) = new_merkle_manager();
+            commit_state_entry_changes(&mut merkle_manager, state_entry_changes).await?;
+            Ok(merkle_manager.merkle_root().clone())
         }
 
         /// Returns a Merkle manager on a new DB, with the DB directory that must outlive it.
@@ -2141,6 +2154,95 @@ mod tests {
                     )))
                 )]
             );
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn test_remove_of_only_leaf_empties_trie() -> Result<(), Box<dyn Error>> {
+            let removed_key = create_state_key_from_path_prefix(merkle_path![1, 0]);
+            let key_added_later = create_state_key_from_path_prefix(merkle_path![0, 1]);
+            let (_temp_dir, mut merkle_manager) = new_merkle_manager();
+            commit_state_entry_changes(
+                &mut merkle_manager,
+                &[(removed_key.clone(), add_timeslot(1))],
+            )
+            .await?;
+
+            // The only leaf sits at the root, so it has no sibling
+            commit_state_entry_changes(
+                &mut merkle_manager,
+                &[(removed_key.clone(), StateEntryChange::Remove)],
+            )
+            .await?;
+
+            assert_eq!(merkle_manager.merkle_root(), &MerkleRoot::default());
+            assert_eq!(merkle_manager.retrieve(&removed_key).await?, None);
+            assert_eq!(
+                merkle_manager
+                    .merkle_db
+                    .get_node(&MerklePath::root())
+                    .await?,
+                None
+            );
+
+            // The emptied DB takes a new leaf as a new DB does
+            let added_changes = [(key_added_later, add_timeslot(2))];
+            commit_state_entry_changes(&mut merkle_manager, &added_changes).await?;
+            assert_eq!(
+                merkle_manager.merkle_root(),
+                &merkle_root_of_new_db_after_commit(&added_changes).await?
+            );
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn test_changes_that_empty_trie_midway_commit_their_net_result(
+        ) -> Result<(), Box<dyn Error>> {
+            let removed_keys = [
+                create_state_key_from_path_prefix(merkle_path![1, 0]),
+                create_state_key_from_path_prefix(merkle_path![0, 1]),
+            ];
+            let added_key = create_state_key_from_path_prefix(merkle_path![1, 1]);
+            let (_temp_dir, mut merkle_manager) = new_merkle_manager();
+            commit_state_entry_changes(
+                &mut merkle_manager,
+                &[
+                    (removed_keys[0].clone(), add_timeslot(1)),
+                    (removed_keys[1].clone(), add_timeslot(2)),
+                ],
+            )
+            .await?;
+
+            // The first removal promotes the other leaf to the root, and the second one empties the trie before the addition
+            commit_state_entry_changes(
+                &mut merkle_manager,
+                &[
+                    (removed_keys[0].clone(), StateEntryChange::Remove),
+                    (removed_keys[1].clone(), StateEntryChange::Remove),
+                    (added_key.clone(), add_timeslot(3)),
+                ],
+            )
+            .await?;
+
+            assert_eq!(
+                merkle_manager.merkle_root(),
+                &merkle_root_of_new_db_after_commit(&[(added_key.clone(), add_timeslot(3))])
+                    .await?
+            );
+            for removed_key in &removed_keys {
+                assert_eq!(merkle_manager.retrieve(removed_key).await?, None);
+            }
+            assert!(merkle_manager.retrieve(&added_key).await?.is_some());
+            // The added leaf sits at the root, so the nodes of the two removed leaves are gone from the DB
+            for removed_leaf_path in [merkle_path![0], merkle_path![1]] {
+                assert_eq!(
+                    merkle_manager
+                        .merkle_db
+                        .get_node(&removed_leaf_path)
+                        .await?,
+                    None
+                );
+            }
             Ok(())
         }
     }

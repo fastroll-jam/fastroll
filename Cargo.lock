@@ -905,6 +905,7 @@ dependencies = [
  "fr-common",
  "mini-moka",
  "rocksdb",
+ "tempfile",
  "thiserror 2.0.17",
  "tokio",
 ]

@@ -21,8 +21,8 @@ pub enum StateManagerError {
     WrongStateMutType,
     #[error("State Entry with the state key already exists ({0})")]
     StateEntryAlreadyExists(String),
-    #[error("MerkleActor is closed")]
-    MerkleActorClosed,
+    #[error("MerkleActor is closed ({0})")]
+    MerkleActorClosed(String),
     #[error("State entry not found in the StateDB (data hash={0})")]
     StateDBMissingEntry(String),
     #[error("Crypto error: {0}")]
