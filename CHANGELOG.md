@@ -14,6 +14,10 @@ Notable changes to FastRoll, per release. The format is based on [Keep a Changel
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-18
+
+Graypaper: 0.8.1
+
 ### Fixed
 
 - Keep uncommitted state changes apart from the bounded state cache, whose eviction could drop a change from later reads and from the commit, or fail a state update with `CacheEntryNotFound`
@@ -479,7 +483,8 @@ Graypaper: 0.7.0
 
 - First public binary release of the fuzz target
 
-[Unreleased]: https://github.com/fastroll-jam/fastroll/compare/v0.3.2...HEAD
+[Unreleased]: https://github.com/fastroll-jam/fastroll/compare/v0.3.3...HEAD
+[0.3.3]: https://github.com/fastroll-jam/fastroll/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/fastroll-jam/fastroll/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/fastroll-jam/fastroll/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/fastroll-jam/fastroll/compare/v0.2.0...v0.3.0
