@@ -39,6 +39,8 @@ pub enum JamCodecError {
     EncodingError(String),
     #[error("Natural {value} is not in its shortest form ({encoded_size} octets)")]
     NaturalNotInShortestForm { value: u64, encoded_size: usize },
+    #[error("Bit sequence of {size_in_bits} bits has non-zero padding bits in its last octet ({last_octet:#04x})")]
+    NonZeroBitPadding { size_in_bits: usize, last_octet: u8 },
 }
 
 /// Trait that allows reading of data into a slice.
@@ -729,10 +731,12 @@ impl JamDecodeFixed for BitVec<u8, Lsb0> {
         input.ensure_remaining_len(expected_bytes)?;
         let mut bv = Self::with_capacity(size_in_bits);
         let mut bytes_read = 0;
+        let mut last_octet = 0;
 
         while bytes_read < expected_bytes {
             let byte = input.read_byte()?;
             bytes_read += 1;
+            last_octet = byte;
 
             for i in 0..8 {
                 if bv.len() < size_in_bits {
@@ -741,6 +745,15 @@ impl JamDecodeFixed for BitVec<u8, Lsb0> {
                     break;
                 }
             }
+        }
+
+        // The bits of the last octet past `size_in_bits` must be zero, since only then the input is the encoding of `bv`
+        let padding_bit_count = expected_bytes * 8 - size_in_bits;
+        if padding_bit_count > 0 && last_octet >> (8 - padding_bit_count) != 0 {
+            return Err(JamCodecError::NonZeroBitPadding {
+                size_in_bits,
+                last_octet,
+            });
         }
         Ok(bv)
     }
@@ -1251,6 +1264,41 @@ mod tests {
             BitVec::decode_fixed(&mut partial_slice, 20),
             Err(JamCodecError::InputError(_))
         ));
+    }
+
+    #[test]
+    fn test_bitvec_rejects_nonzero_padding_bits() -> Result<(), Box<dyn std::error::Error>> {
+        // Bit 3 of the only octet is padding past 3 bits
+        assert!(matches!(
+            BitVec::decode_fixed(&mut [0b0000_1000].as_slice(), 3),
+            Err(JamCodecError::NonZeroBitPadding {
+                size_in_bits: 3,
+                last_octet: 0x08
+            })
+        ));
+        // The only padding bit past 7 bits, and the lowest of the seven padding bits past 1 bit
+        assert!(matches!(
+            BitVec::decode_fixed(&mut [0x80].as_slice(), 7),
+            Err(JamCodecError::NonZeroBitPadding { .. })
+        ));
+        assert!(matches!(
+            BitVec::decode_fixed(&mut [0x02].as_slice(), 1),
+            Err(JamCodecError::NonZeroBitPadding { .. })
+        ));
+        assert!(matches!(
+            BitVec::decode(&mut [0x03, 0x08].as_slice()),
+            Err(JamCodecError::NonZeroBitPadding { .. })
+        ));
+        // Set bits within the size still decode
+        assert_eq!(
+            BitVec::decode_fixed(&mut [0b0000_0111].as_slice(), 3)?,
+            bitvec![u8, Lsb0; 1, 1, 1]
+        );
+        assert_eq!(
+            BitVec::decode_fixed(&mut [0xFF].as_slice(), 8)?,
+            bitvec![u8, Lsb0; 1; 8]
+        );
+        Ok(())
     }
 
     #[test]

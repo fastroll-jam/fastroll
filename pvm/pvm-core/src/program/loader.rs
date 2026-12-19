@@ -109,11 +109,7 @@ impl ProgramLoader {
         // Decode the instruction data (c)
         let instruction_data = Vec::<u8>::decode_fixed(input, instruction_data_size)?;
 
-        // Decode the opcode bitmask (k). Its padding bits must be zero, since only then the blob encodes `k`.
-        let padding_bit_count = opcode_bitmask_size * 8 - instruction_data_size;
-        if padding_bit_count > 0 && input[opcode_bitmask_size - 1] >> (8 - padding_bit_count) != 0 {
-            return Err(VMCoreError::InvalidProgram);
-        }
+        // Decode the opcode bitmask (k), which fails on non-zero padding bits since the blob then does not encode `k`
         let opcode_bitmask = BitVec::decode_fixed(input, instruction_data_size)?;
 
         if !Self::is_valid_instruction_sequence(&instruction_data, &opcode_bitmask) {
@@ -457,7 +453,9 @@ mod tests {
             *blob.last_mut().ok_or("empty blob")? |= 0b10;
             assert!(matches!(
                 ProgramLoader::deblob_program_code(&blob),
-                Err(VMCoreError::InvalidProgram)
+                Err(VMCoreError::JamCodecError(
+                    JamCodecError::NonZeroBitPadding { .. }
+                ))
             ));
             Ok(())
         }
