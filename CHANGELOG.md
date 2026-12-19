@@ -18,6 +18,7 @@ Notable changes to FastRoll, per release. The format is based on [Keep a Changel
 
 - Reject a variable-length natural that is not in its shortest form (e.g. `0x80 0x00` for 0), including length prefixes, tags and the sizes of a program blob, since the GP codec gives each value exactly one encoding
 - Reject a bit sequence whose unused bits of the last octet are not zero, e.g. in an assurance bitfield
+- Reject a dictionary whose keys or a set whose elements are not in strictly ascending order, in work reports (segment-root lookup, prerequisites) and in the state (`χ_Z`, `π_S`, `ω`, `ξ`, `ψ`)
 
 ## [0.3.3] - 2026-12-18
 

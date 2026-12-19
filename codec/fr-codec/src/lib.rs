@@ -41,6 +41,10 @@ pub enum JamCodecError {
     NaturalNotInShortestForm { value: u64, encoded_size: usize },
     #[error("Bit sequence of {size_in_bits} bits has non-zero padding bits in its last octet ({last_octet:#04x})")]
     NonZeroBitPadding { size_in_bits: usize, last_octet: u8 },
+    #[error("Dictionary key of entry {entry_index} (0-based) is not above the key of the entry before it")]
+    DictionaryKeysNotAscending { entry_index: usize },
+    #[error("Set element {element_index} (0-based) is not above the element before it")]
+    SetElementsNotAscending { element_index: usize },
 }
 
 /// Trait that allows reading of data into a slice.
@@ -502,15 +506,7 @@ impl<K: JamEncode + Eq + Ord, V: JamEncode> JamEncode for BTreeMap<K, V> {
 
 impl<K: JamDecode + Eq + Ord, V: JamDecode> JamDecode for BTreeMap<K, V> {
     fn decode<I: JamInput>(input: &mut I) -> Result<Self, JamCodecError> {
-        let mut map = Self::new();
-        let len = usize::decode(input)?;
-
-        for _ in 0..len {
-            let key = K::decode(input)?;
-            let value = V::decode(input)?;
-            map.insert(key, value);
-        }
-        Ok(map)
+        decode_dictionary(input, |input| Ok((K::decode(input)?, V::decode(input)?)))
     }
 }
 
@@ -529,13 +525,60 @@ impl<T: JamEncode + Ord> JamEncode for BTreeSet<T> {
 
 impl<T: JamDecode + Ord> JamDecode for BTreeSet<T> {
     fn decode<I: JamInput>(input: &mut I) -> Result<Self, JamCodecError> {
-        let len = usize::decode(input)?; // length discriminator
-        let mut set = Self::new();
-        for _ in 0..len {
-            set.insert(T::decode(input)?);
-        }
-        Ok(set)
+        Ok(decode_set_elements(input, T::decode)?.into_iter().collect())
     }
+}
+
+/// Decodes a length-prefixed dictionary whose entries `decode_entry` reads, failing unless the keys strictly ascend.
+pub fn decode_dictionary<I: JamInput, K: Ord, V>(
+    input: &mut I,
+    decode_entry: impl FnMut(&mut I) -> Result<(K, V), JamCodecError>,
+) -> Result<BTreeMap<K, V>, JamCodecError> {
+    let entries = decode_strictly_ascending_sequence(
+        input,
+        decode_entry,
+        |(key, _)| key,
+        |entry_index| JamCodecError::DictionaryKeysNotAscending { entry_index },
+    )?;
+    // Builds the map in bulk from the sorted entries, which costs less than inserting each
+    Ok(BTreeMap::from_iter(entries))
+}
+
+/// Decodes the length-prefixed elements of a set with `decode_element`, failing unless they strictly ascend.
+/// Returns them in that order, for a set kept as a sorted `Vec`.
+pub fn decode_set_elements<I: JamInput, T: Ord>(
+    input: &mut I,
+    decode_element: impl FnMut(&mut I) -> Result<T, JamCodecError>,
+) -> Result<Vec<T>, JamCodecError> {
+    decode_strictly_ascending_sequence(
+        input,
+        decode_element,
+        |element| element,
+        |element_index| JamCodecError::SetElementsNotAscending { element_index },
+    )
+}
+
+/// Decodes a length-prefixed sequence with `decode_element`, failing unless the keys that `key_of` gives strictly ascend.
+/// The failure is `not_ascending_error` of the 0-based index of the first element whose key is not above the key before it.
+fn decode_strictly_ascending_sequence<I: JamInput, E, K: Ord>(
+    input: &mut I,
+    mut decode_element: impl FnMut(&mut I) -> Result<E, JamCodecError>,
+    key_of: impl Fn(&E) -> &K,
+    not_ascending_error: impl Fn(usize) -> JamCodecError,
+) -> Result<Vec<E>, JamCodecError> {
+    let len = usize::decode(input)?; // length discriminator
+    let mut elements = Vec::with_capacity(reservable_capacity::<E, I>(len, input));
+    for index in 0..len {
+        let element = decode_element(input)?;
+        if elements
+            .last()
+            .is_some_and(|last| key_of(&element) <= key_of(last))
+        {
+            return Err(not_ascending_error(index));
+        }
+        elements.push(element);
+    }
+    Ok(elements)
 }
 
 impl<T: JamEncode> JamEncode for Box<T> {
@@ -1347,6 +1390,40 @@ mod tests {
         let encoded = map.encode().unwrap();
         let decoded = BTreeMap::decode(&mut encoded.as_slice()).unwrap();
         assert_eq!(map, decoded);
+    }
+
+    #[test]
+    fn test_map_rejects_keys_not_ascending() -> Result<(), Box<dyn std::error::Error>> {
+        let unordered_encodings: [&[u8]; 2] = [
+            // Keys 2 then 1
+            &[0x02, 0x02, 0x0A, 0x01, 0x0B],
+            // Key 1 twice
+            &[0x02, 0x01, 0x0A, 0x01, 0x0B],
+        ];
+        for mut encoded in unordered_encodings {
+            assert!(matches!(
+                BTreeMap::<u8, u8>::decode(&mut encoded),
+                Err(JamCodecError::DictionaryKeysNotAscending { entry_index: 1 })
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_set_rejects_elements_not_ascending() -> Result<(), Box<dyn std::error::Error>> {
+        let unordered_encodings: [&[u8]; 2] = [
+            // Elements 2 then 1
+            &[0x02, 0x02, 0x01],
+            // Element 1 twice
+            &[0x02, 0x01, 0x01],
+        ];
+        for mut encoded in unordered_encodings {
+            assert!(matches!(
+                BTreeSet::<u8>::decode(&mut encoded),
+                Err(JamCodecError::SetElementsNotAscending { element_index: 1 })
+            ));
+        }
+        Ok(())
     }
 
     #[test]
