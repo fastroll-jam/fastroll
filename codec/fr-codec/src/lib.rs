@@ -37,6 +37,8 @@ pub enum JamCodecError {
     InputError(String),
     #[error("Encoding error: {0}")]
     EncodingError(String),
+    #[error("Natural {value} is not in its shortest form ({encoded_size} octets)")]
+    NaturalNotInShortestForm { value: u64, encoded_size: usize },
 }
 
 /// Trait that allows reading of data into a slice.
@@ -216,10 +218,17 @@ where
     if length_prefix == 8 {
         // Case 3: 2^56 <= x < 2^64
         let value = u64::decode_fixed(input, 8)?;
+        // A value below `2^56` has a shorter encoding
+        if value < 1 << 56 {
+            return Err(JamCodecError::NaturalNotInShortestForm {
+                value,
+                encoded_size: 9,
+            });
+        }
         return U::try_from(value).map_err(|e| JamCodecError::ConversionError(e.to_string()));
     }
 
-    // Case 2: 2^7l <= x < 2^7(l+1)
+    // Case 2: `2^(7l) <= x < 2^(7(l+1))` in `l + 1` octets
     let l = length_prefix;
     let mask = if l >= 7 { 0 } else { 0xFFu8 >> (l + 1) };
     let quotient = (first_byte & mask) as u64;
@@ -227,6 +236,13 @@ where
 
     // Combine quotient and remainder to get the final decoded value
     let value = (quotient << (8 * l)) | remainder;
+    // A value below `2^(7l)` has a shorter encoding. It never holds for `l = 0`, since the first octet is not zero.
+    if value < 1 << (7 * l) {
+        return Err(JamCodecError::NaturalNotInShortestForm {
+            value,
+            encoded_size: l + 1,
+        });
+    }
     U::try_from(value).map_err(|e| JamCodecError::ConversionError(e.to_string()))
 }
 
@@ -864,6 +880,44 @@ mod tests {
             (1u64 << 56).encode().unwrap(),
             vec![0b11111111, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01]
         ); // 0b11111111 for prefix
+    }
+
+    #[test]
+    fn test_natural_rejects_non_shortest_form() -> Result<(), Box<dyn std::error::Error>> {
+        let non_shortest_encodings: [&[u8]; 5] = [
+            // 0 in two octets
+            &[0x80, 0x00],
+            // `2^7 - 1` in two octets
+            &[0x80, 0x7F],
+            // `2^14 - 1` in three octets
+            &[0xC0, 0xFF, 0x3F],
+            // `2^49 - 1` in eight octets, whose first octet holds no value bits
+            &[0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01],
+            // `2^56 - 1` in nine octets
+            &[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00],
+        ];
+        for mut encoded in non_shortest_encodings {
+            assert!(matches!(
+                u64::decode(&mut encoded),
+                Err(JamCodecError::NaturalNotInShortestForm { .. })
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_natural_accepts_lowest_value_of_each_size() -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(u64::decode(&mut [0x80, 0x80].as_slice())?, 1 << 7);
+        assert_eq!(u64::decode(&mut [0xC0, 0x00, 0x40].as_slice())?, 1 << 14);
+        assert_eq!(
+            u64::decode(&mut [0xFE, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02].as_slice())?,
+            1 << 49
+        );
+        assert_eq!(
+            u64::decode(&mut [0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01].as_slice())?,
+            1 << 56
+        );
+        Ok(())
     }
 
     #[test]

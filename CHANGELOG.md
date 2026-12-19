@@ -14,6 +14,10 @@ Notable changes to FastRoll, per release. The format is based on [Keep a Changel
 
 ## [Unreleased]
 
+### Fixed
+
+- Reject a variable-length natural that is not in its shortest form (e.g. `0x80 0x00` for 0), including length prefixes, tags and the sizes of a program blob, since the GP codec gives each value exactly one encoding
+
 ## [0.3.3] - 2026-12-18
 
 Graypaper: 0.8.1
