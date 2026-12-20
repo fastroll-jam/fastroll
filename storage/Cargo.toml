@@ -8,9 +8,18 @@ repository.workspace = true
 
 [dependencies]
 fr-block = { workspace = true }
+fr-codec = { workspace = true }
 fr-common = { workspace = true }
 fr-config = { workspace = true }
 fr-db = { workspace = true }
 fr-state = { workspace = true }
 async-trait = { workspace = true }
+tempfile = { workspace = true, optional = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true }
+
+[features]
+test-utils = ["dep:tempfile"]

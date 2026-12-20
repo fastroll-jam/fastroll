@@ -11,7 +11,10 @@ use async_trait::async_trait;
 use fr_block::types::block::Block;
 use fr_codec::prelude::*;
 use fr_common::BlockHeaderHash;
-use fr_storage::{node_storage::NodeStorage, server_trait::NodeServerTrait};
+use fr_storage::{
+    node_storage::NodeStorage,
+    server_trait::{BlockRequestDirection, NodeServerTrait},
+};
 
 #[derive(Debug, Clone, JamEncode, JamDecode)]
 pub struct BlockRequestInitArgs {
@@ -50,12 +53,13 @@ impl CeStream for BlockRequest {
         storage: &Self::Storage,
         init_args: Self::InitArgs,
     ) -> Result<Self::RespArgs, NetworkError> {
+        let direction = if init_args.ascending_excl {
+            BlockRequestDirection::AscendingExclusive
+        } else {
+            BlockRequestDirection::DescendingInclusive
+        };
         let blocks = storage
-            .get_blocks(
-                init_args.header_hash,
-                init_args.ascending_excl,
-                init_args.max_blocks,
-            )
+            .get_blocks(&init_args.header_hash, direction, init_args.max_blocks)
             .await?;
         Ok(Self::RespArgs { blocks })
     }
