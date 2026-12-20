@@ -306,8 +306,10 @@ mod tests {
     const PANICKING_SERVICE: ServiceId = 2;
     const OVERSIZED_CODE_SERVICE: ServiceId = 3;
     const YIELDING_SERVICE: ServiceId = 4;
+    const MAX_SIZE_CODE_SERVICE: ServiceId = 5;
 
-    /// Creates a state manager with a service without code, one whose code panics, one whose code exceeds `W_C`, and one whose code halts and yields a hash.
+    /// Creates a state manager with a service without code, one whose code panics, and three whose code halts and yields a hash.
+    /// The code that yields is 100 octets for `YIELDING_SERVICE`, `W_C` for `MAX_SIZE_CODE_SERVICE` and `W_C + 1` for `OVERSIZED_CODE_SERVICE`, metadata included.
     /// Each has a regular balance of 100 and a supervisor balance of 200.
     async fn state_manager_with_services(
         temp_dir: &tempfile::TempDir,
@@ -324,11 +326,16 @@ mod tests {
             ),
             (
                 OVERSIZED_CODE_SERVICE,
-                Some(trap_program_filled_with_metadata(
-                    MAX_SERVICE_CODE_SIZE + 1,
-                )?),
+                Some(accumulate_program_yielding_hash(MAX_SERVICE_CODE_SIZE + 1)?),
             ),
-            (YIELDING_SERVICE, Some(accumulate_program_yielding_hash()?)),
+            (
+                YIELDING_SERVICE,
+                Some(accumulate_program_yielding_hash(100)?),
+            ),
+            (
+                MAX_SIZE_CODE_SERVICE,
+                Some(accumulate_program_yielding_hash(MAX_SERVICE_CODE_SIZE)?),
+            ),
         ] {
             let code_hash = match code {
                 Some(code) => add_code_preimage(&state_manager, service_id, code).await?,
@@ -425,6 +432,28 @@ mod tests {
                     accumulate_host == YIELDING_SERVICE
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_accumulate_limits_service_code_size_including_metadata(
+    ) -> Result<(), Box<dyn Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let state_manager = state_manager_with_services(&temp_dir).await?;
+
+        // Both programs halt and yield a hash, but the metadata makes the code of `OVERSIZED_CODE_SERVICE` one octet longer than `W_C`
+        for (accumulate_host, runs_code) in [
+            (MAX_SIZE_CODE_SERVICE, true),
+            (OVERSIZED_CODE_SERVICE, false),
+        ] {
+            let result = accumulate_transfers(state_manager.clone(), accumulate_host, &[]).await?;
+
+            assert_eq!(
+                result.yielded_accumulate_hash.is_some(),
+                runs_code,
+                "service {accumulate_host}"
+            );
         }
         Ok(())
     }

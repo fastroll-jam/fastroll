@@ -15,19 +15,25 @@ pub(crate) fn trap_program_filled_with_metadata(
     program_filled_with_metadata(&[0, 0, 1, 0, 0b1], program_len)
 }
 
-/// Encodes a standard program whose `accumulate` entry point halts with an output of 32 octets.
-pub(crate) fn accumulate_program_yielding_hash() -> Result<Vec<u8>, Box<dyn Error>> {
+/// Encodes a standard program whose `accumulate` entry point halts with an output of 32 octets, with metadata that fills it up to `program_len` octets.
+pub(crate) fn accumulate_program_yielding_hash(
+    program_len: usize,
+) -> Result<Vec<u8>, Box<dyn Error>> {
     let code = [
         0, 0, 0, 0, 0, // `trap` (opcode 0) up to the entry point at 5
         51, 8, 32, // `load_imm` (opcode 51) of the output length into register 8
         50, 0, // `jump_ind` (opcode 50) to the halt address in register 0
     ];
     let instruction_bitmask = [0b0011_1111, 0b0000_0001];
-    // Code blob with an empty jump table
+    program_filled_with_metadata(&code_blob(&code, &instruction_bitmask), program_len)
+}
+
+/// Encodes a code blob of `code` and its `instruction_bitmask`, with an empty jump table.
+fn code_blob(code: &[u8], instruction_bitmask: &[u8]) -> Vec<u8> {
     let mut code_blob = vec![0, 0, code.len() as u8];
     code_blob.extend(code);
     code_blob.extend(instruction_bitmask);
-    program_filled_with_metadata(&code_blob, 100)
+    code_blob
 }
 
 /// Encodes a standard program of `code_blob`, with metadata that fills it up to `program_len` octets.
