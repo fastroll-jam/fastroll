@@ -91,6 +91,25 @@ impl NetworkManager {
             PeerConnection::new(conn.clone(), LocalNodeRole::Acceptor, DashMap::default()),
         )?;
 
+        Self::accept_streams(
+            conn,
+            socket_addr,
+            block_import_mpsc_sender,
+            all_peers,
+            storage,
+        )
+        .await;
+        Ok(())
+    }
+
+    /// Accepts the streams that the peer opens on a connection until the connection closes, and handles each stream in its own task.
+    pub(crate) async fn accept_streams(
+        conn: quinn::Connection,
+        socket_addr: SocketAddrV6,
+        block_import_mpsc_sender: mpsc::Sender<Block>,
+        all_peers: Arc<AllValidatorPeers>,
+        storage: Arc<NodeStorage>,
+    ) {
         // TODO: Network: Monitor connection closure
         while let Ok((send_stream, recv_stream)) = conn.accept_bi().await {
             let all_peers_cloned = all_peers.clone();
@@ -110,7 +129,6 @@ impl NetworkManager {
                 .await;
             });
         }
-        Ok(())
     }
 
     async fn read_stream_kind(

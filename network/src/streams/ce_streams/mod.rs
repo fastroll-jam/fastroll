@@ -1,4 +1,10 @@
-use crate::{error::NetworkError, streams::stream_kinds::CeStreamKind, types::CHUNK_SIZE};
+use crate::{
+    error::NetworkError,
+    streams::{
+        message::{expect_finish, read_message, write_message},
+        stream_kinds::CeStreamKind,
+    },
+};
 use async_trait::async_trait;
 use fr_codec::prelude::*;
 use fr_storage::server_trait::NodeServerTrait;
@@ -16,102 +22,77 @@ pub enum NodeRole {
     Auditor,
 }
 
-mod ce_stream_utils {
-    use super::*;
-
-    pub(super) async fn open_stream_and_request<T>(
-        conn: quinn::Connection,
-        args: T::InitArgs,
-    ) -> Result<quinn::RecvStream, NetworkError>
-    where
-        T: CeStream + ?Sized,
-    {
-        let (mut send_stream, recv_stream) = conn.open_bi().await?;
-        // Send a single-byte stream kind identifier to the peer so that it can accept the stream.
-        let stream_kind_byte = vec![T::CE_STREAM_KIND as u8];
-        send_stream.write_all(&stream_kind_byte).await?;
-        // Send a request
-        send_stream.write_all(&args.encode()?).await?;
-        // Close the stream
-        send_stream.finish()?;
-        tracing::debug!("[{}] Sent CE stream request", T::CE_STREAM_KIND);
-        Ok(recv_stream)
-    }
-
-    pub(super) async fn read_respond<T>(
-        recv_stream: &mut quinn::RecvStream,
-    ) -> Result<Option<T::RespType>, NetworkError>
-    where
-        T: CeStream + ?Sized,
-    {
-        let resp = match recv_stream.read_chunk(CHUNK_SIZE, true).await {
-            Ok(Some(chunk)) => {
-                let mut bytes: &[u8] = &chunk.bytes;
-                tracing::debug!("[{}] Received respond", T::CE_STREAM_KIND);
-                Some(T::decode_response(&mut bytes))
-            }
-            Ok(None) => {
-                tracing::warn!("[{}] Stream closed", T::CE_STREAM_KIND);
-                None
-            }
-            Err(e) => {
-                tracing::error!("[{}] Error receiving respond: {e}", T::CE_STREAM_KIND);
-                None
-            }
-        };
-        Ok(resp)
-    }
-
-    pub(super) async fn respond<T>(
-        send_stream: &mut quinn::SendStream,
-        args: T::RespArgs,
-    ) -> Result<(), NetworkError>
-    where
-        T: CeStream + ?Sized,
-    {
-        let args_encoded = T::encode_response_args(args)?;
-        send_stream.write_all(args_encoded.as_slice()).await?;
-        Ok(())
-    }
-}
-
+/// Protocol of a CE stream kind with one request message and one response message, each followed by FIN.
 #[async_trait]
 pub trait CeStream {
     const INITIATOR_ROLE: NodeRole;
     const ACCEPTOR_ROLE: NodeRole;
     const CE_STREAM_KIND: CeStreamKind;
+    /// The largest request message content that the acceptor reads.
+    const MAX_REQUEST_SIZE: usize;
+    /// The largest response message content that the initiator reads.
+    const MAX_RESPONSE_SIZE: usize;
 
-    type InitArgs: JamEncode + JamDecode + Send;
-    type RespArgs: JamEncode + JamDecode + Send;
+    type InitArgs: JamEncode + Send;
+    type RespArgs: Send;
     type RespType: Debug;
     type Storage: NodeServerTrait + Sync;
 
+    /// Sends a request on a new stream and returns the decoded response.
     async fn request(
         conn: quinn::Connection,
-        args: Self::InitArgs,
+        init_args: Self::InitArgs,
     ) -> Result<Self::RespType, NetworkError> {
-        let mut recv_stream = ce_stream_utils::open_stream_and_request::<Self>(conn, args).await?;
-        let resp = ce_stream_utils::read_respond::<Self>(&mut recv_stream)
-            .await?
-            .ok_or(NetworkError::CeStreamRecvError)?;
-        Ok(resp)
+        let (mut send_stream, mut recv_stream) = conn.open_bi().await?;
+        // Send a single-byte stream kind identifier to the peer so that it can accept the stream.
+        send_stream.write_all(&[Self::CE_STREAM_KIND as u8]).await?;
+        write_message(&mut send_stream, &init_args.encode()?).await?;
+        send_stream.finish()?;
+        tracing::debug!("[{}] Sent CE stream request", Self::CE_STREAM_KIND);
+
+        let response = read_message(&mut recv_stream, Self::MAX_RESPONSE_SIZE).await?;
+        expect_finish(&mut recv_stream).await?;
+        tracing::debug!("[{}] Received response", Self::CE_STREAM_KIND);
+        Self::decode_response(&init_args, &response)
     }
 
-    fn decode_response(bytes: &mut &[u8]) -> Self::RespType;
+    /// Decodes the response message to the request `init_args`.
+    fn decode_response(
+        init_args: &Self::InitArgs,
+        response: &[u8],
+    ) -> Result<Self::RespType, NetworkError>;
 
-    async fn process(
-        storage: &Self::Storage,
-        init_args: Self::InitArgs,
-    ) -> Result<Self::RespArgs, NetworkError>;
+    /// Reads the request message and the FIN after it, then decodes the request.
+    async fn read_request(
+        recv_stream: &mut quinn::RecvStream,
+    ) -> Result<Self::InitArgs, NetworkError> {
+        let request = read_message(recv_stream, Self::MAX_REQUEST_SIZE).await?;
+        expect_finish(recv_stream).await?;
+        Self::decode_request(&request)
+    }
 
+    /// Decodes a request message, rejecting any content but one well-formed request.
+    fn decode_request(request: &[u8]) -> Result<Self::InitArgs, NetworkError>;
+
+    /// Processes a request and sends the response as one message, then FIN.
     async fn process_and_respond(
         send_stream: &mut quinn::SendStream,
         storage: &Self::Storage,
         init_args: Self::InitArgs,
     ) -> Result<(), NetworkError> {
         let resp_args = Self::process(storage, init_args).await?;
-        ce_stream_utils::respond::<Self>(send_stream, resp_args).await
+        let response = Self::encode_response_args(resp_args)?;
+        write_message(send_stream, &response).await?;
+        send_stream.finish()?;
+        Ok(())
     }
 
+    /// Processes a request into the arguments of its response.
+    async fn process(
+        storage: &Self::Storage,
+        init_args: Self::InitArgs,
+    ) -> Result<Self::RespArgs, NetworkError>;
+
+    /// Encodes the arguments of a response into the response message content.
     fn encode_response_args(args: Self::RespArgs) -> Result<Vec<u8>, NetworkError>;
 }
