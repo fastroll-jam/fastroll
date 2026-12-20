@@ -20,6 +20,7 @@ Notable changes to FastRoll, per release. The format is based on [Keep a Changel
 - Reject a bit sequence whose unused bits of the last octet are not zero, e.g. in an assurance bitfield
 - Reject a dictionary whose keys or a set whose elements are not in strictly ascending order, in work reports (segment-root lookup, prerequisites) and in the state (`χ_Z`, `π_S`, `ω`, `ξ`, `ψ`)
 - Reject a service account whose encoded version is not 0
+- Store the extrinsics of an imported block, so that the node can serve the block to its peers, which failed for every block it had not authored
 
 ## [0.3.3] - 2026-12-18
 

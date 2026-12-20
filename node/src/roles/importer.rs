@@ -12,6 +12,7 @@ use fr_block::{
         block::{Block, BlockHeader, BlockHeaderError},
         extrinsics::ExtrinsicsError,
     },
+    xt_db::XtDBError,
 };
 use fr_codec::prelude::*;
 use fr_common::{ByteEncodable, EntropyHash, StateRoot, HASH_SIZE, X_E, X_F, X_T};
@@ -80,6 +81,8 @@ pub enum BlockImportError {
     BlockHeaderError(#[from] BlockHeaderError),
     #[error("BlockHeaderDBError: {0}")]
     BlockHeaderDBError(#[from] BlockHeaderDBError),
+    #[error("XtDBError: {0}")]
+    XtDBError(#[from] XtDBError),
     #[error("JamCodecError: {0}")]
     JamCodecError(#[from] JamCodecError),
     #[error("CryptoError: {0}")]
@@ -166,6 +169,11 @@ impl BlockImporter {
                 .await?;
 
         if matches!(block_commit_mode, BlockCommitMode::Immediate) {
+            // Store the extrinsics first, so that a stored header always has them to serve the block to peers
+            storage
+                .xt_db()
+                .set_xt(header.extrinsic_hash(), block.extrinsics)
+                .await?;
             // Store the block header to the block header DB & ancestor set
             let header_db = storage.header_db();
             header_db.insert_header(header_hash, header).await?;
