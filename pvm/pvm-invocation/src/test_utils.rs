@@ -1,5 +1,5 @@
 use fr_codec::prelude::*;
-use fr_common::{CodeHash, Octets, ServiceId};
+use fr_common::{Balance, CodeHash, Octets, ServiceId};
 use fr_crypto::{hash, Blake2b256};
 use fr_state::{
     manager::StateManager,
@@ -26,6 +26,32 @@ pub(crate) fn accumulate_program_yielding_hash(
     ];
     let instruction_bitmask = [0b0011_1111, 0b0000_0001];
     program_filled_with_metadata(&code_blob(&code, &instruction_bitmask), program_len)
+}
+
+/// Encodes a standard program whose `accumulate` entry point makes a deferred transfer of `amount` to `receiver`, then halts.
+/// The transfer credits the regular balance, with a memo of zeros and a gas limit of 0.
+pub(crate) fn accumulate_program_transferring(
+    receiver: ServiceId,
+    amount: Balance,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    // A 1-octet immediate is sign-extended, so each value must be below 128
+    let receiver = i8::try_from(receiver)? as u8;
+    let amount = i8::try_from(amount)? as u8;
+    // `transfer` takes the source, the receiver, the balance flags, the amount, the gas limit `l` and the memo address `o` in registers 7 to 12
+    // The source `2^64 - 1` is the accumulate host, and `o` is 64 octets past the start of the arguments, in the zero padding of their page
+    let code = [
+        0, 0, 0, 0, 0, // `trap` (opcode 0) up to the entry point at 5
+        149, 0x7C, 64, // `add_imm_64` (opcode 149) of 64 to register 7 into register 12
+        51, 7, 0xFF, // `load_imm` (opcode 51) of `2^64 - 1` into register 7
+        51, 8, receiver, // `load_imm` of the receiver into register 8
+        51, 9, // `load_imm` of 0, which debits and credits regular balances, into register 9
+        51, 10, amount, // `load_imm` of the amount into register 10
+        51, 11, // `load_imm` of 0 into register 11
+        10, 22, // `ecalli` (opcode 10) of `transfer` (22)
+        50, 0, // `jump_ind` (opcode 50) to the halt address in register 0
+    ];
+    let instruction_bitmask = [0b0011_1111, 0b0100_1001, 0b1010_1001, 0b0000_0000];
+    program_filled_with_metadata(&code_blob(&code, &instruction_bitmask), 100)
 }
 
 /// Encodes a code blob of `code` and its `instruction_bitmask`, with an empty jump table.

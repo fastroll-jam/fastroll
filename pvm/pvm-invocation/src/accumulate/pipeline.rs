@@ -791,6 +791,7 @@ async fn accumulate_single_service(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_utils::{accumulate_program_transferring, add_code_preimage};
     use fr_common::{
         workloads::{RefineStats, WorkDigest, WorkExecutionResult},
         Balance, ByteArray, CORE_COUNT,
@@ -806,7 +807,7 @@ mod tests {
         test_utils::init_db_and_manager,
         types::{
             privileges::{AssignServices, PrivilegedServices},
-            AccountLookupsEntry, AccountMetadata, AuthQueue, StagingSet,
+            AccountLookupsEntry, AccountMetadata, AuthQueue, EpochEntropy, StagingSet,
         },
     };
     use std::error::Error;
@@ -1234,6 +1235,54 @@ mod tests {
             .collect();
         assert_eq!(accumulated_services, [supervisor, junior, supervisor]);
         assert_eq!(result.accumulated_reports_count, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_accumulate_outer_processes_transfers_of_earlier_round(
+    ) -> Result<(), Box<dyn Error>> {
+        let sender = 1;
+        let receiver = 2;
+        let temp_dir = tempfile::tempdir()?;
+        let state_manager = state_manager_with_services(&temp_dir, &[(receiver, receiver)]).await?;
+        state_manager
+            .add_epoch_entropy(EpochEntropy::default())
+            .await?;
+        let sender_code = accumulate_program_transferring(receiver, 5)?;
+        state_manager
+            .add_account_metadata(
+                sender,
+                AccountMetadata {
+                    code_hash: add_code_preimage(&state_manager, sender, sender_code).await?,
+                    // Keeps the balance above the threshold `a_t` after the transfer
+                    balance: 1_000,
+                    ..Default::default()
+                },
+            )
+            .await?;
+
+        // The first round processes the input transfer beside the sender, whose code creates `t*`.
+        // The second round processes `t*`, so it follows the input transfer.
+        let input_transfer = deferred_transfer(receiver, 1);
+        let result = accumulate_outer(
+            state_manager,
+            1_000,
+            vec![input_transfer.clone()],
+            &[],
+            &BTreeMap::from([(sender, 1_000)]),
+        )
+        .await?;
+
+        assert_eq!(
+            result.processed_transfers,
+            [
+                input_transfer,
+                DeferredTransfer {
+                    from: sender,
+                    ..deferred_transfer(receiver, 5)
+                }
+            ]
+        );
         Ok(())
     }
 
