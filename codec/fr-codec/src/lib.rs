@@ -37,6 +37,14 @@ pub enum JamCodecError {
     InputError(String),
     #[error("Encoding error: {0}")]
     EncodingError(String),
+    #[error("Natural {value} is not in its shortest form ({encoded_size} octets)")]
+    NaturalNotInShortestForm { value: u64, encoded_size: usize },
+    #[error("Bit sequence of {size_in_bits} bits has non-zero padding bits in its last octet ({last_octet:#04x})")]
+    NonZeroBitPadding { size_in_bits: usize, last_octet: u8 },
+    #[error("Dictionary key of entry {entry_index} (0-based) is not above the key of the entry before it")]
+    DictionaryKeysNotAscending { entry_index: usize },
+    #[error("Set element {element_index} (0-based) is not above the element before it")]
+    SetElementsNotAscending { element_index: usize },
 }
 
 /// Trait that allows reading of data into a slice.
@@ -216,10 +224,17 @@ where
     if length_prefix == 8 {
         // Case 3: 2^56 <= x < 2^64
         let value = u64::decode_fixed(input, 8)?;
+        // A value below `2^56` has a shorter encoding
+        if value < 1 << 56 {
+            return Err(JamCodecError::NaturalNotInShortestForm {
+                value,
+                encoded_size: 9,
+            });
+        }
         return U::try_from(value).map_err(|e| JamCodecError::ConversionError(e.to_string()));
     }
 
-    // Case 2: 2^7l <= x < 2^7(l+1)
+    // Case 2: `2^(7l) <= x < 2^(7(l+1))` in `l + 1` octets
     let l = length_prefix;
     let mask = if l >= 7 { 0 } else { 0xFFu8 >> (l + 1) };
     let quotient = (first_byte & mask) as u64;
@@ -227,6 +242,13 @@ where
 
     // Combine quotient and remainder to get the final decoded value
     let value = (quotient << (8 * l)) | remainder;
+    // A value below `2^(7l)` has a shorter encoding. It never holds for `l = 0`, since the first octet is not zero.
+    if value < 1 << (7 * l) {
+        return Err(JamCodecError::NaturalNotInShortestForm {
+            value,
+            encoded_size: l + 1,
+        });
+    }
     U::try_from(value).map_err(|e| JamCodecError::ConversionError(e.to_string()))
 }
 
@@ -484,15 +506,7 @@ impl<K: JamEncode + Eq + Ord, V: JamEncode> JamEncode for BTreeMap<K, V> {
 
 impl<K: JamDecode + Eq + Ord, V: JamDecode> JamDecode for BTreeMap<K, V> {
     fn decode<I: JamInput>(input: &mut I) -> Result<Self, JamCodecError> {
-        let mut map = Self::new();
-        let len = usize::decode(input)?;
-
-        for _ in 0..len {
-            let key = K::decode(input)?;
-            let value = V::decode(input)?;
-            map.insert(key, value);
-        }
-        Ok(map)
+        decode_dictionary(input, |input| Ok((K::decode(input)?, V::decode(input)?)))
     }
 }
 
@@ -511,13 +525,60 @@ impl<T: JamEncode + Ord> JamEncode for BTreeSet<T> {
 
 impl<T: JamDecode + Ord> JamDecode for BTreeSet<T> {
     fn decode<I: JamInput>(input: &mut I) -> Result<Self, JamCodecError> {
-        let len = usize::decode(input)?; // length discriminator
-        let mut set = Self::new();
-        for _ in 0..len {
-            set.insert(T::decode(input)?);
-        }
-        Ok(set)
+        Ok(decode_set_elements(input, T::decode)?.into_iter().collect())
     }
+}
+
+/// Decodes a length-prefixed dictionary whose entries `decode_entry` reads, failing unless the keys strictly ascend.
+pub fn decode_dictionary<I: JamInput, K: Ord, V>(
+    input: &mut I,
+    decode_entry: impl FnMut(&mut I) -> Result<(K, V), JamCodecError>,
+) -> Result<BTreeMap<K, V>, JamCodecError> {
+    let entries = decode_strictly_ascending_sequence(
+        input,
+        decode_entry,
+        |(key, _)| key,
+        |entry_index| JamCodecError::DictionaryKeysNotAscending { entry_index },
+    )?;
+    // Builds the map in bulk from the sorted entries, which costs less than inserting each
+    Ok(BTreeMap::from_iter(entries))
+}
+
+/// Decodes the length-prefixed elements of a set with `decode_element`, failing unless they strictly ascend.
+/// Returns them in that order, for a set kept as a sorted `Vec`.
+pub fn decode_set_elements<I: JamInput, T: Ord>(
+    input: &mut I,
+    decode_element: impl FnMut(&mut I) -> Result<T, JamCodecError>,
+) -> Result<Vec<T>, JamCodecError> {
+    decode_strictly_ascending_sequence(
+        input,
+        decode_element,
+        |element| element,
+        |element_index| JamCodecError::SetElementsNotAscending { element_index },
+    )
+}
+
+/// Decodes a length-prefixed sequence with `decode_element`, failing unless the keys that `key_of` gives strictly ascend.
+/// The failure is `not_ascending_error` of the 0-based index of the first element whose key is not above the key before it.
+fn decode_strictly_ascending_sequence<I: JamInput, E, K: Ord>(
+    input: &mut I,
+    mut decode_element: impl FnMut(&mut I) -> Result<E, JamCodecError>,
+    key_of: impl Fn(&E) -> &K,
+    not_ascending_error: impl Fn(usize) -> JamCodecError,
+) -> Result<Vec<E>, JamCodecError> {
+    let len = usize::decode(input)?; // length discriminator
+    let mut elements = Vec::with_capacity(reservable_capacity::<E, I>(len, input));
+    for index in 0..len {
+        let element = decode_element(input)?;
+        if elements
+            .last()
+            .is_some_and(|last| key_of(&element) <= key_of(last))
+        {
+            return Err(not_ascending_error(index));
+        }
+        elements.push(element);
+    }
+    Ok(elements)
 }
 
 impl<T: JamEncode> JamEncode for Box<T> {
@@ -713,10 +774,12 @@ impl JamDecodeFixed for BitVec<u8, Lsb0> {
         input.ensure_remaining_len(expected_bytes)?;
         let mut bv = Self::with_capacity(size_in_bits);
         let mut bytes_read = 0;
+        let mut last_octet = 0;
 
         while bytes_read < expected_bytes {
             let byte = input.read_byte()?;
             bytes_read += 1;
+            last_octet = byte;
 
             for i in 0..8 {
                 if bv.len() < size_in_bits {
@@ -725,6 +788,15 @@ impl JamDecodeFixed for BitVec<u8, Lsb0> {
                     break;
                 }
             }
+        }
+
+        // The bits of the last octet past `size_in_bits` must be zero, since only then the input is the encoding of `bv`
+        let padding_bit_count = expected_bytes * 8 - size_in_bits;
+        if padding_bit_count > 0 && last_octet >> (8 - padding_bit_count) != 0 {
+            return Err(JamCodecError::NonZeroBitPadding {
+                size_in_bits,
+                last_octet,
+            });
         }
         Ok(bv)
     }
@@ -864,6 +936,41 @@ mod tests {
             (1u64 << 56).encode().unwrap(),
             vec![0b11111111, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01]
         ); // 0b11111111 for prefix
+    }
+
+    #[test]
+    fn test_natural_rejects_non_shortest_form() -> Result<(), Box<dyn std::error::Error>> {
+        let non_shortest_encodings: [&[u8]; 5] = [
+            // 0 in two octets
+            &[0x80, 0x00],
+            // `2^7 - 1` in two octets
+            &[0x80, 0x7F],
+            // `2^14 - 1` in three octets
+            &[0xC0, 0xFF, 0x3F],
+            // `2^49 - 1` in eight octets, whose first octet holds no value bits
+            &[0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01],
+            // `2^56 - 1` in nine octets
+            &[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00],
+        ];
+        for mut encoded in non_shortest_encodings {
+            assert!(matches!(
+                u64::decode(&mut encoded),
+                Err(JamCodecError::NaturalNotInShortestForm { .. })
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_natural_accepts_lowest_value_of_each_size() -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(u64::decode(&mut [0].as_slice())?, 0);
+        for extra_octets in 1..=8 {
+            let value = 1u64 << (7 * extra_octets);
+            let encoded = value.encode()?;
+            assert_eq!(encoded.len(), extra_octets + 1);
+            assert_eq!(u64::decode(&mut encoded.as_slice())?, value);
+        }
+        Ok(())
     }
 
     #[test]
@@ -1200,6 +1307,41 @@ mod tests {
     }
 
     #[test]
+    fn test_bitvec_rejects_nonzero_padding_bits() -> Result<(), Box<dyn std::error::Error>> {
+        // Bit 3 of the only octet is padding past 3 bits
+        assert!(matches!(
+            BitVec::decode_fixed(&mut [0b0000_1000].as_slice(), 3),
+            Err(JamCodecError::NonZeroBitPadding {
+                size_in_bits: 3,
+                last_octet: 0x08
+            })
+        ));
+        // The only padding bit past 7 bits, and the lowest of the seven padding bits past 1 bit
+        assert!(matches!(
+            BitVec::decode_fixed(&mut [0x80].as_slice(), 7),
+            Err(JamCodecError::NonZeroBitPadding { .. })
+        ));
+        assert!(matches!(
+            BitVec::decode_fixed(&mut [0x02].as_slice(), 1),
+            Err(JamCodecError::NonZeroBitPadding { .. })
+        ));
+        assert!(matches!(
+            BitVec::decode(&mut [0x03, 0x08].as_slice()),
+            Err(JamCodecError::NonZeroBitPadding { .. })
+        ));
+        // Set bits within the size still decode
+        assert_eq!(
+            BitVec::decode_fixed(&mut [0b0000_0111].as_slice(), 3)?,
+            bitvec![u8, Lsb0; 1, 1, 1]
+        );
+        assert_eq!(
+            BitVec::decode_fixed(&mut [0xFF].as_slice(), 8)?,
+            bitvec![u8, Lsb0; 1; 8]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_bitvec_fixed_encode_length_mismatch() {
         let mut bv = BitVec::new();
         bv.push(true);
@@ -1245,6 +1387,40 @@ mod tests {
         let encoded = map.encode().unwrap();
         let decoded = BTreeMap::decode(&mut encoded.as_slice()).unwrap();
         assert_eq!(map, decoded);
+    }
+
+    #[test]
+    fn test_map_rejects_keys_not_ascending() -> Result<(), Box<dyn std::error::Error>> {
+        let unordered_encodings: [&[u8]; 2] = [
+            // Keys 2 then 1
+            &[0x02, 0x02, 0x0A, 0x01, 0x0B],
+            // Key 1 twice
+            &[0x02, 0x01, 0x0A, 0x01, 0x0B],
+        ];
+        for mut encoded in unordered_encodings {
+            assert!(matches!(
+                BTreeMap::<u8, u8>::decode(&mut encoded),
+                Err(JamCodecError::DictionaryKeysNotAscending { entry_index: 1 })
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_set_rejects_elements_not_ascending() -> Result<(), Box<dyn std::error::Error>> {
+        let unordered_encodings: [&[u8]; 2] = [
+            // Elements 2 then 1
+            &[0x02, 0x02, 0x01],
+            // Element 1 twice
+            &[0x02, 0x01, 0x01],
+        ];
+        for mut encoded in unordered_encodings {
+            assert!(matches!(
+                BTreeSet::<u8>::decode(&mut encoded),
+                Err(JamCodecError::SetElementsNotAscending { element_index: 1 })
+            ));
+        }
+        Ok(())
     }
 
     #[test]

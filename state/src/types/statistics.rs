@@ -3,7 +3,7 @@ use crate::{
     state_utils::{SimpleStateComponent, StateComponent, StateEntryType, StateKeyConstant},
 };
 use fr_block::types::extrinsics::preimages::PreimagesXtEntry;
-use fr_codec::prelude::*;
+use fr_codec::{decode_dictionary, prelude::*};
 use fr_common::{
     workloads::RefineStats, CoreIndex, ServiceId, UnsignedGas, ValidatorIndex, CORE_COUNT,
     MAX_VALIDATOR_COUNT,
@@ -371,15 +371,12 @@ impl JamEncode for ServiceStats {
 
 impl JamDecode for ServiceStats {
     fn decode<T: JamInput>(input: &mut T) -> Result<Self, JamCodecError> {
-        let mut map = BTreeMap::new();
-        let len = usize::decode(input)?;
-
-        for _ in 0..len {
-            let key = ServiceId::decode_fixed(input, 4)?;
-            let value = ServiceStatsEntry::decode(input)?;
-            map.insert(key, value);
-        }
-        Ok(Self(map))
+        Ok(Self(decode_dictionary(input, |input| {
+            Ok((
+                ServiceId::decode_fixed(input, 4)?,
+                ServiceStatsEntry::decode(input)?,
+            ))
+        })?))
     }
 }
 
@@ -455,6 +452,24 @@ mod service_stats_tests {
         assert_eq!(encoded.len(), 11);
         assert_eq!(encoded[8..], [1, 2, 3]);
         assert_eq!(ServiceStatsEntry::decode(&mut encoded.as_slice())?, entry);
+        Ok(())
+    }
+
+    #[test]
+    fn test_decode_rejects_service_ids_not_ascending() -> Result<(), Box<dyn Error>> {
+        // Service ids 2 then 1, and service id 2 twice
+        let unordered_service_ids: [[ServiceId; 2]; 2] = [[2, 1], [2, 2]];
+        for service_ids in unordered_service_ids {
+            let mut encoded = service_ids.len().encode()?;
+            for service_id in service_ids {
+                encoded.extend(service_id.encode_fixed(4)?);
+                encoded.extend(ServiceStatsEntry::default().encode()?);
+            }
+            assert!(matches!(
+                ServiceStats::decode(&mut encoded.as_slice()),
+                Err(JamCodecError::DictionaryKeysNotAscending { entry_index: 1 })
+            ));
+        }
         Ok(())
     }
 

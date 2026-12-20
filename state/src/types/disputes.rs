@@ -2,7 +2,7 @@ use crate::{
     impl_simple_state_component,
     state_utils::{SimpleStateComponent, StateComponent, StateEntryType, StateKeyConstant},
 };
-use fr_codec::prelude::*;
+use fr_codec::{decode_set_elements, prelude::*};
 use fr_common::WorkReportHash;
 use fr_crypto::types::*;
 use std::fmt::{Display, Formatter};
@@ -10,7 +10,7 @@ use std::fmt::{Display, Formatter};
 /// A record of historical dispute verdicts and their associated offenders set.
 ///
 /// Represents `ψ` of the GP.
-#[derive(Clone, Debug, Default, PartialEq, Eq, JamEncode, JamDecode)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, JamEncode)]
 pub struct DisputesState {
     /// `ψ_G`: Hash of correct work-reports.
     pub good_set: Vec<WorkReportHash>,
@@ -47,6 +47,18 @@ impl Display for DisputesState {
         }
         writeln!(f, "  ]")?;
         write!(f, "}}")
+    }
+}
+
+// Implemented manually to reject sets whose elements do not strictly ascend, since the state encodes each of `ψ_G`, `ψ_B`, `ψ_W` and `ψ_O` as its sorted set.
+impl JamDecode for DisputesState {
+    fn decode<I: JamInput>(input: &mut I) -> Result<Self, JamCodecError> {
+        Ok(Self {
+            good_set: decode_set_elements(input, WorkReportHash::decode)?,
+            bad_set: decode_set_elements(input, WorkReportHash::decode)?,
+            wonky_set: decode_set_elements(input, WorkReportHash::decode)?,
+            punish_set: decode_set_elements(input, Ed25519PubKey::decode)?,
+        })
     }
 }
 
@@ -100,6 +112,10 @@ mod tests {
         Ed25519PubKey(ByteArray([byte; 32]))
     }
 
+    fn work_report_hash(byte: u8) -> WorkReportHash {
+        ByteArray([byte; 32])
+    }
+
     #[test]
     fn test_sort_extend_punish_set_with_culprit_also_fault() -> Result<(), Box<dyn Error>> {
         let mut disputes = DisputesState {
@@ -115,6 +131,37 @@ mod tests {
             disputes.punish_set,
             vec![ed25519_key(1), ed25519_key(2), ed25519_key(3)]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_decode_rejects_sets_not_ascending() -> Result<(), Box<dyn Error>> {
+        let unordered_hashes = vec![work_report_hash(2), work_report_hash(1)];
+        let disputes_with_one_unordered_set = [
+            DisputesState {
+                good_set: unordered_hashes.clone(),
+                ..Default::default()
+            },
+            DisputesState {
+                bad_set: unordered_hashes.clone(),
+                ..Default::default()
+            },
+            DisputesState {
+                wonky_set: unordered_hashes,
+                ..Default::default()
+            },
+            DisputesState {
+                punish_set: vec![ed25519_key(1), ed25519_key(1)],
+                ..Default::default()
+            },
+        ];
+        for disputes in disputes_with_one_unordered_set {
+            let encoded = disputes.encode()?;
+            assert!(matches!(
+                DisputesState::decode(&mut encoded.as_slice()),
+                Err(JamCodecError::SetElementsNotAscending { element_index: 1 })
+            ));
+        }
         Ok(())
     }
 }

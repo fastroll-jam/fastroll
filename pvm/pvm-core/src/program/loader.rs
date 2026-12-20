@@ -56,7 +56,7 @@ impl ProgramLoader {
     /// Decodes code element of the formatted program code into instruction data (c), opcode bitmask (k) and dynamic jump table (j).
     /// Used by `Ψ` and the `compile` host call.
     ///
-    /// Fails when `|j|` exceeds `Z_J`, `z` exceeds `MAX_JUMP_TABLE_ENTRY_SIZE`, `|c|` exceeds `Z_C`, or the rest of the blob is not exactly `j`, `c` and `k` with zero padding bits.
+    /// Fails when `|j|` or `|c|` is not in its shortest form, `|j|` exceeds `Z_J`, `z` exceeds `MAX_JUMP_TABLE_ENTRY_SIZE`, `|c|` exceeds `Z_C`, or the rest of the blob is not exactly `j`, `c` and `k` with zero padding bits.
     /// All sizes are checked before any data is read, so a truncated blob cannot reserve the sizes its header claims.
     /// Also fails when the instruction sequence is invalid by `v_blob`.
     /// The check of the start PC by `v_inst` is left to the caller, e.g. `instruction_at` in `Ψ`.
@@ -109,11 +109,7 @@ impl ProgramLoader {
         // Decode the instruction data (c)
         let instruction_data = Vec::<u8>::decode_fixed(input, instruction_data_size)?;
 
-        // Decode the opcode bitmask (k). Its padding bits must be zero, since only then the blob encodes `k`.
-        let padding_bit_count = opcode_bitmask_size * 8 - instruction_data_size;
-        if padding_bit_count > 0 && input[opcode_bitmask_size - 1] >> (8 - padding_bit_count) != 0 {
-            return Err(VMCoreError::InvalidProgram);
-        }
+        // Decode the opcode bitmask (k), which fails on non-zero padding bits since the blob then does not encode `k`
         let opcode_bitmask = BitVec::decode_fixed(input, instruction_data_size)?;
 
         if !Self::is_valid_instruction_sequence(&instruction_data, &opcode_bitmask) {
@@ -395,6 +391,20 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn test_deblob_rejects_size_not_in_shortest_form() -> Result<(), Box<dyn Error>> {
+        // `|j| = 0` in two octets, then `z = 0` and `|c| = 1`
+        let mut blob = vec![0x80, 0x00, 0, 1];
+        append_traps(&mut blob, 1)?;
+        assert!(matches!(
+            ProgramLoader::deblob_program_code(&blob),
+            Err(VMCoreError::JamCodecError(
+                JamCodecError::NaturalNotInShortestForm { .. }
+            ))
+        ));
+        Ok(())
+    }
+
     mod instruction_sequence_tests {
         use super::*;
 
@@ -443,7 +453,9 @@ mod tests {
             *blob.last_mut().ok_or("empty blob")? |= 0b10;
             assert!(matches!(
                 ProgramLoader::deblob_program_code(&blob),
-                Err(VMCoreError::InvalidProgram)
+                Err(VMCoreError::JamCodecError(
+                    JamCodecError::NonZeroBitPadding { .. }
+                ))
             ));
             Ok(())
         }

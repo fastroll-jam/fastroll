@@ -2,7 +2,7 @@ use crate::{
     impl_simple_state_component,
     state_utils::{SimpleStateComponent, StateComponent, StateEntryType, StateKeyConstant},
 };
-use fr_codec::prelude::*;
+use fr_codec::{decode_dictionary, prelude::*};
 use fr_common::{ServiceId, UnsignedGas, CORE_COUNT};
 use fr_limited_vec::FixedVec;
 use std::{
@@ -95,13 +95,12 @@ impl JamDecode for PrivilegedServices {
         })?;
         let designate_service = ServiceId::decode_fixed(input, 4)?;
         let registrar_service = ServiceId::decode_fixed(input, 4)?;
-        let always_accumulate_services_count = usize::decode(input)?;
-        let mut always_accumulate_services = AlwaysAccumulateServices::new();
-        for _ in 0..always_accumulate_services_count {
-            let service_id = ServiceId::decode_fixed(input, 4)?;
-            let gas_limit = UnsignedGas::decode_fixed(input, 8)?;
-            always_accumulate_services.insert(service_id, gas_limit);
-        }
+        let always_accumulate_services = decode_dictionary(input, |input| {
+            Ok((
+                ServiceId::decode_fixed(input, 4)?,
+                UnsignedGas::decode_fixed(input, 8)?,
+            ))
+        })?;
 
         Ok(Self {
             manager_service,
@@ -110,5 +109,38 @@ impl JamDecode for PrivilegedServices {
             registrar_service,
             always_accumulate_services,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error;
+
+    #[test]
+    fn test_decode_rejects_always_accumulate_services_not_ascending() -> Result<(), Box<dyn Error>>
+    {
+        let privileged_services = PrivilegedServices {
+            always_accumulate_services: AlwaysAccumulateServices::from([(1, 100), (2, 100)]),
+            ..Default::default()
+        };
+        let encoded = privileged_services.encode()?;
+        // The encoding ends with the two always-accumulate entries, each a 4-octet service id and an 8-octet gas
+        let entries_start = encoded.len() - 24;
+
+        // Service ids 2 then 1
+        let mut swapped_service_ids = encoded.clone();
+        swapped_service_ids[entries_start..].rotate_left(12);
+        // Service id 1 twice
+        let mut repeated_service_id = encoded;
+        repeated_service_id.copy_within(entries_start..entries_start + 12, entries_start + 12);
+
+        for unordered_encoding in [swapped_service_ids, repeated_service_id] {
+            assert!(matches!(
+                PrivilegedServices::decode(&mut unordered_encoding.as_slice()),
+                Err(JamCodecError::DictionaryKeysNotAscending { entry_index: 1 })
+            ));
+        }
+        Ok(())
     }
 }

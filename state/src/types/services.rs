@@ -183,8 +183,15 @@ impl JamDecode for AccountMetadata {
     where
         Self: Sized,
     {
+        // The GP encodes the version of every service account as 0
+        let version = u8::decode(input)?;
+        if version != SERVICE_ACCOUNT_VERSION {
+            return Err(JamCodecError::InputError(format!(
+                "Service account version {version} is not {SERVICE_ACCOUNT_VERSION}"
+            )));
+        }
         Ok(Self {
-            version: u8::decode(input)?,
+            version,
             code_hash: CodeHash::decode(input)?,
             supervisor_service_id: ServiceId::decode_fixed(input, 4)?,
             supervisor_created_at: TimeslotIndex::decode_fixed(input, 4)?,
@@ -630,6 +637,17 @@ mod tests {
         );
         assert_eq!(metadata.size_hint(), encoded.len());
         assert_eq!(AccountMetadata::decode(&mut encoded.as_slice())?, metadata);
+        Ok(())
+    }
+
+    #[test]
+    fn test_account_metadata_decode_rejects_non_zero_version() -> Result<(), Box<dyn Error>> {
+        let mut encoded = account_metadata_with_distinct_octets().encode()?;
+        encoded[0] = 1;
+        assert!(matches!(
+            AccountMetadata::decode(&mut encoded.as_slice()),
+            Err(JamCodecError::InputError(_))
+        ));
         Ok(())
     }
 
