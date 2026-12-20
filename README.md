@@ -87,6 +87,7 @@ Avoid `git submodule update --remote`, because upstream branches may target newe
 | Block import with simple forks | [jam-test-vectors](https://github.com/jam-conformance/jam-test-vectors) `traces/fuzzy*`, [jam-fuzzing](https://github.com/jam-conformance/jam-fuzzing) `fuzz-reports/<gp-version>/traces` | [block_importer.rs](integration/tests/block_importer.rs) | [fuzzer.rs](fuzz/src/fuzzer.rs) |
 | Codec, erasure, shuffle | [jam-test-vectors](https://github.com/jam-conformance/jam-test-vectors) `codec`, `erasure`, `shuffle` | [codec.rs](integration/tests/codec.rs), [erasure.rs](integration/tests/erasure.rs), [shuffle.rs](integration/tests/shuffle.rs) | |
 | Ed25519 | [jam-crypto](https://github.com/jam-conformance/jam-crypto) `ed25519` | [ed25519_consensus.rs](integration/tests/ed25519_consensus.rs) | |
+| Bandersnatch VRF | [jam-crypto](https://github.com/jam-conformance/jam-crypto) `bandersnatch`, the Ring VRF on `full` only | [bandersnatch_vrf.rs](integration/tests/bandersnatch_vrf.rs) | |
 
 [integration/build.rs](integration/build.rs) generates the PVM and block import test cases.
 

@@ -196,6 +196,7 @@ verify_vectors() {
   require_any_file "integration/jam-conformance/fuzz-reports/0.8.1/traces" "*.bin"
   [[ -f integration/jam-crypto/ed25519/vectors.json ]] || \
     die "Ed25519 consensus vectors are missing"
+  require_any_file "integration/jam-crypto/bandersnatch/vectors" "*.json"
 
   echo "Test-vector revisions and sparse files verified."
   du -sh "${VECTOR_SUBMODULES[@]}"
@@ -231,6 +232,7 @@ setup_submodule \
 
 setup_submodule \
   "integration/jam-crypto" \
-  "/ed25519/vectors.json"
+  "/ed25519/vectors.json" \
+  "/bandersnatch/vectors/*.json"
 
 verify_vectors
