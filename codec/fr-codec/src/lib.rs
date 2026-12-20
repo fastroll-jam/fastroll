@@ -963,16 +963,13 @@ mod tests {
 
     #[test]
     fn test_natural_accepts_lowest_value_of_each_size() -> Result<(), Box<dyn std::error::Error>> {
-        assert_eq!(u64::decode(&mut [0x80, 0x80].as_slice())?, 1 << 7);
-        assert_eq!(u64::decode(&mut [0xC0, 0x00, 0x40].as_slice())?, 1 << 14);
-        assert_eq!(
-            u64::decode(&mut [0xFE, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02].as_slice())?,
-            1 << 49
-        );
-        assert_eq!(
-            u64::decode(&mut [0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01].as_slice())?,
-            1 << 56
-        );
+        assert_eq!(u64::decode(&mut [0].as_slice())?, 0);
+        for extra_octets in 1..=8 {
+            let value = 1u64 << (7 * extra_octets);
+            let encoded = value.encode()?;
+            assert_eq!(encoded.len(), extra_octets + 1);
+            assert_eq!(u64::decode(&mut encoded.as_slice())?, value);
+        }
         Ok(())
     }
 
