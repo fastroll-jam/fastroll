@@ -160,7 +160,7 @@ mod bandersnatch_vrf {
     /// FastRoll's ring proof uses random blinding, so its bytes differ from the vector's.
     #[test]
     #[cfg_attr(
-        not(feature = "full"),
+        any(feature = "tiny", feature = "fuzz"),
         ignore = "The ring commitment and proof of the vectors use the domain `|D| = 2048` of the `full` spec"
     )]
     fn test_ring_vrf_vectors() -> Result<(), Box<dyn Error>> {

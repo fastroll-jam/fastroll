@@ -196,7 +196,10 @@ verify_vectors() {
   require_any_file "integration/jam-conformance/fuzz-reports/0.8.1/traces" "*.bin"
   [[ -f integration/jam-crypto/ed25519/vectors.json ]] || \
     die "Ed25519 consensus vectors are missing"
-  require_any_file "integration/jam-crypto/bandersnatch/vectors" "*.json"
+  [[ -f integration/jam-crypto/bandersnatch/vectors/bandersnatch_sha-512_ell2_thin.json ]] || \
+    die "Bandersnatch Thin VRF vectors are missing"
+  [[ -f integration/jam-crypto/bandersnatch/vectors/bandersnatch_sha-512_ell2_ring.json ]] || \
+    die "Bandersnatch Ring VRF vectors are missing"
 
   echo "Test-vector revisions and sparse files verified."
   du -sh "${VECTOR_SUBMODULES[@]}"
