@@ -109,7 +109,7 @@ impl BlockAuthor {
 
     /// The first phase of block authoring: prepares all header fields and commits a new block header.
     ///
-    /// New blocks can be announced after executing this phase.
+    /// The scheduler announces the block after the second phase stores its extrinsics.
     pub async fn author_block_commit_header(
         &mut self,
         storage: Arc<NodeStorage>,

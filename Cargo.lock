@@ -1186,11 +1186,14 @@ version = "0.3.3"
 dependencies = [
  "async-trait",
  "fr-block",
+ "fr-codec",
  "fr-common",
  "fr-config",
  "fr-db",
  "fr-state",
+ "tempfile",
  "thiserror 2.0.17",
+ "tokio",
 ]
 
 [[package]]

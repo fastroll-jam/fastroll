@@ -14,6 +14,11 @@ Notable changes to FastRoll, per release. The format is based on [Keep a Changel
 
 ## [Unreleased]
 
+### Added
+
+- Serve CE 128 block requests in both directions with size-prefixed messages, capped at 128 blocks per response
+- Store imported blocks' extrinsics so that peers can request them, and publish new best blocks after their extrinsics are available
+
 ### Fixed
 
 - Reject a variable-length natural that is not in its shortest form (e.g. `0x80 0x00` for 0), including length prefixes, tags and the sizes of a program blob, since the GP codec gives each value exactly one encoding

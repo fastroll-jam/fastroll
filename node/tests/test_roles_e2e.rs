@@ -13,7 +13,10 @@ use fr_node::{
     },
 };
 use fr_state::state_utils::add_all_simple_state_entries;
-use fr_storage::node_storage::NodeStorage;
+use fr_storage::{
+    node_storage::NodeStorage,
+    server_trait::{BlockRequestDirection, NodeServerTrait},
+};
 use std::{
     error::Error,
     net::{Ipv6Addr, SocketAddrV6},
@@ -106,12 +109,23 @@ async fn author_importer_e2e() -> Result<(), Box<dyn Error>> {
     // Block importer role
     let output = BlockImporter::import_block(
         importer_node.storage(),
-        new_block,
+        new_block.clone(),
         false,
         BlockCommitMode::Immediate,
     )
     .await?;
     assert_eq!(author_post_state_root, output.post_state_root);
+
+    // The importer serves the imported block with its extrinsics
+    let served_blocks = importer_node
+        .storage()
+        .get_blocks(
+            &new_block.header.hash()?,
+            BlockRequestDirection::DescendingInclusive,
+            1,
+        )
+        .await?;
+    assert_eq!(served_blocks, vec![new_block]);
 
     Ok(())
 }

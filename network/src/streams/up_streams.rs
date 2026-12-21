@@ -11,6 +11,7 @@ use crate::{
 };
 use fr_block::types::block::Block;
 use fr_codec::prelude::*;
+use fr_storage::server_trait::BlockRequestDirection;
 use quinn::{RecvStream, SendStream};
 use tokio::sync::mpsc;
 
@@ -84,18 +85,20 @@ impl UpStreamHandler {
                             conn_cloned,
                             BlockRequestInitArgs {
                                 header_hash: block_announcement.header_hash,
-                                ascending_excl: false,
+                                direction: BlockRequestDirection::DescendingInclusive,
                                 max_blocks: 1,
                             },
                         )
                         .await
-                        {
-                            Ok(blocks) => {
+                        .and_then(|blocks| {
+                            blocks
+                                .into_iter()
+                                .next()
+                                .ok_or(NetworkError::EmptyBlockResponse)
+                        }) {
+                            Ok(block) => {
                                 // Block Importer: validate the received block
-                                if let Err(e) = block_import_mpsc_sender_cloned
-                                    .send(blocks[0].clone())
-                                    .await
-                                {
+                                if let Err(e) = block_import_mpsc_sender_cloned.send(block).await {
                                     tracing::error!(
                                         "Block Importer mpsc channel receiver closed: {e}"
                                     )

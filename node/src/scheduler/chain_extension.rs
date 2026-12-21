@@ -52,17 +52,17 @@ pub async fn extend_chain(
         let new_header = author
             .author_block_commit_header(jam_node.storage())
             .await?;
+        let new_header_hash = new_header.hash()?;
         let storage = jam_node.storage();
+        let (new_block, post_state_root) = author
+            .author_block_commit_state(storage.clone(), new_header_hash.clone())
+            .await?;
         storage.header_db().set_best_header(new_header.clone());
         // TODO: GRANDPA: Block finalization handling
-        storage
-            .header_db()
-            .commit_header(new_header.clone())
-            .await?;
 
         tracing::info!(
             "🎁 Authored a new block ({}) (slot: {})",
-            new_header.hash()?,
+            new_header_hash,
             new_header.timeslot_index()
         );
 
@@ -73,9 +73,6 @@ pub async fn extend_chain(
             .announce_block_to_all_peers(&new_header)
             .await?;
 
-        let (new_block, post_state_root) = author
-            .author_block_commit_state(jam_node.storage(), new_header.hash()?)
-            .await?;
         tracing::trace!(
             "Header: {}\nXts: {:?} post state root: {}",
             new_block.header,
