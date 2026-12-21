@@ -14,9 +14,14 @@ Notable changes to FastRoll, per release. The format is based on [Keep a Changel
 
 ## [Unreleased]
 
+### Changed
+
+- Update workspace dependencies, including the erasure coding backend
+
 ### Fixed
 
 - Update the QUIC, TLS and byte-buffer dependencies to address published security vulnerabilities
+- Update JSON, time, random number and other dependencies to address published security vulnerabilities
 
 ## [0.3.4] - 2026-12-21
 
