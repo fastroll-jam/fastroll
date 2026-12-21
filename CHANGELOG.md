@@ -17,6 +17,7 @@ Notable changes to FastRoll, per release. The format is based on [Keep a Changel
 ### Changed
 
 - Update workspace dependencies, including the erasure coding backend
+- Update the Bandersnatch VRF library to ark-vrf 0.7.0
 
 ### Fixed
 

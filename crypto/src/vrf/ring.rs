@@ -1,21 +1,21 @@
 use crate::{error::CryptoError, types::*};
 use ark_vrf::{suites::bandersnatch, CanonicalDeserializeExact};
-use bandersnatch::Public;
+use bandersnatch::PublicKey;
 use fr_common::ByteEncodable;
 use tracing::instrument;
 
-/// Converts `ValidatorKeySet` type into `Vec<Public>` type.
+/// Converts `ValidatorKeySet` type into `Vec<PublicKey>` type.
 ///
 /// The padding point replaces each key that does not decode to a point of the prime subgroup, since it has no corresponding Bandersnatch point.
 /// The padding point also replaces the identity key, which `ark-vrf` rejects as a ring member. Draft 37 of the Bandersnatch VRF specification states this rule, and draft 35 does not cover the identity key.
 #[instrument(level = "debug", skip_all, name = "construct_ring")]
 pub(crate) fn validator_set_to_bandersnatch_ring(
     validator_set: &ValidatorKeySet,
-) -> Result<Vec<Public>, CryptoError> {
+) -> Result<Vec<PublicKey>, CryptoError> {
     let mut public_keys = vec![];
     validator_set.iter().for_each(|validator_key| {
-        let pk = Public::deserialize_compressed_exact(validator_key.bandersnatch.as_slice())
-            .unwrap_or_else(|_| Public::padding());
+        let pk = PublicKey::deserialize_compressed_exact(validator_key.bandersnatch.as_slice())
+            .unwrap_or_else(|_| PublicKey::padding());
         public_keys.push(pk);
     });
     Ok(public_keys)
@@ -35,7 +35,7 @@ mod tests {
 
     fn ring_from_bandersnatch_keys(
         bandersnatch_keys: &[BandersnatchPubKey],
-    ) -> Result<Vec<Public>, Box<dyn Error>> {
+    ) -> Result<Vec<PublicKey>, Box<dyn Error>> {
         let validator_keys = bandersnatch_keys
             .iter()
             .map(|bandersnatch| ValidatorKey {
@@ -59,9 +59,9 @@ mod tests {
                 valid_key.clone(),
             ])?,
             [
-                Public::padding(),
-                Public::padding(),
-                Public::deserialize_compressed_exact(valid_key.as_slice())?,
+                PublicKey::padding(),
+                PublicKey::padding(),
+                PublicKey::deserialize_compressed_exact(valid_key.as_slice())?,
             ]
         );
         Ok(())
@@ -71,7 +71,7 @@ mod tests {
     fn test_ring_replaces_key_outside_prime_subgroup_with_padding() -> Result<(), Box<dyn Error>> {
         let key = BandersnatchPubKey::from_hex(KEY_OUTSIDE_PRIME_SUBGROUP)?;
 
-        assert_eq!(ring_from_bandersnatch_keys(&[key])?, [Public::padding()]);
+        assert_eq!(ring_from_bandersnatch_keys(&[key])?, [PublicKey::padding()]);
         Ok(())
     }
 }

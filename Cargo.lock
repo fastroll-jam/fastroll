@@ -199,9 +199,9 @@ dependencies = [
 
 [[package]]
 name = "ark-vrf"
-version = "0.6.2"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "de6fd966733b1b2f8419926f1934f7188792a78e38863247e4374727f6f6366a"
+checksum = "ccf48165a97a2eb5c441b2d9d3efa9db1cfc5b0e0cc88a78ec6d7e2742ab6fb3"
 dependencies = [
  "ark-bls12-381",
  "ark-ec",
@@ -210,6 +210,7 @@ dependencies = [
  "ark-serialize",
  "ark-std",
  "digest 0.10.7",
+ "getrandom_or_panic",
  "sha2 0.10.9",
  "w3f-ring-proof",
  "zeroize",

@@ -5,7 +5,7 @@ use crate::{
     types::{public_keys::BandersnatchPubKey, Ed25519PubKey},
 };
 use ark_vrf::{
-    reexports::ark_serialize::CanonicalSerialize, suites::bandersnatch::Secret as ArkSecret,
+    reexports::ark_serialize::CanonicalSerialize, suites::bandersnatch::SecretKey as ArkSecret,
     CanonicalDeserializeExact,
 };
 use fr_common::{ByteArray, ByteEncodable, CommonTypeError};
@@ -40,7 +40,7 @@ impl SecretKey for BandersnatchSecretKey {
     }
 
     fn public_key(&self) -> Result<Self::PublicKey, CryptoError> {
-        let ark_public = ArkSecret::deserialize_compressed_exact(self.as_slice())?.public();
+        let ark_public = ArkSecret::deserialize_compressed_exact(self.as_slice())?.public_key();
         let mut buf = Vec::with_capacity(32);
         ark_public.serialize_compressed(&mut buf)?;
         let key = Self::PublicKey::from_slice(&buf)?;
