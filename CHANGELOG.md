@@ -14,6 +14,10 @@ Notable changes to FastRoll, per release. The format is based on [Keep a Changel
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-21
+
+Graypaper: 0.8.1
+
 ### Added
 
 - Serve CE 128 block requests in both directions with size-prefixed messages, capped at 128 blocks per response
@@ -495,7 +499,8 @@ Graypaper: 0.7.0
 
 - First public binary release of the fuzz target
 
-[Unreleased]: https://github.com/fastroll-jam/fastroll/compare/v0.3.3...HEAD
+[Unreleased]: https://github.com/fastroll-jam/fastroll/compare/v0.3.4...HEAD
+[0.3.4]: https://github.com/fastroll-jam/fastroll/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/fastroll-jam/fastroll/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/fastroll-jam/fastroll/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/fastroll-jam/fastroll/compare/v0.3.0...v0.3.1
