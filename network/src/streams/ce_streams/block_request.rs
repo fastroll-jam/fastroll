@@ -420,4 +420,29 @@ mod block_request_loopback_tests {
         assert_eq!(header_hashes_of(&blocks)?, header_hashes[1..=1]);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_unsupported_stream_kinds_are_reset() -> Result<(), Box<dyn Error>> {
+        let (_temp_dir, storage, header_hashes) = linear_chain_storage(2).await?;
+        let (_client_endpoint, conn) = connect_to_block_server(storage).await?;
+
+        // CE 129 is a kind this node does not serve, and 130 is no stream kind
+        for stream_kind_byte in [CeStreamKind::StateRequest as u8, 130] {
+            let read_result = send_raw_stream(&conn, stream_kind_byte, &[]).await?;
+            assert!(
+                is_rejected(&read_result),
+                "stream kind {stream_kind_byte}: {read_result:?}"
+            );
+        }
+
+        // The connection still serves a block request
+        let init_args = BlockRequestInitArgs {
+            header_hash: header_hashes[0].clone(),
+            direction: BlockRequestDirection::AscendingExclusive,
+            max_blocks: 1,
+        };
+        let blocks = BlockRequest::request(conn.clone(), init_args).await?;
+        assert_eq!(header_hashes_of(&blocks)?, header_hashes[1..=1]);
+        Ok(())
+    }
 }

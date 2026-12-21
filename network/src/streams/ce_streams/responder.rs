@@ -31,7 +31,10 @@ impl CeStreamResponder {
                 Self::serve::<BlockRequest>(&mut send_stream, &mut recv_stream, &node_storage).await
             }
             _ => {
-                unimplemented!()
+                tracing::debug!(
+                    "[{stream_kind}] Rejecting a stream of a kind this node does not serve"
+                );
+                reject_stream(&mut send_stream, &mut recv_stream);
             }
         }
     }
@@ -77,7 +80,7 @@ fn is_caused_by_peer(error: &NetworkError) -> bool {
 }
 
 /// Resets the send half and stops the receive half of a stream, which the peer reads as the rejection of its request.
-fn reject_stream(send_stream: &mut SendStream, recv_stream: &mut RecvStream) {
+pub(crate) fn reject_stream(send_stream: &mut SendStream, recv_stream: &mut RecvStream) {
     // A half that is already closed needs no reset or stop, so the errors are ignored
     let _ = send_stream.reset(CE_STREAM_REJECTED_ERROR_CODE);
     let _ = recv_stream.stop(CE_STREAM_REJECTED_ERROR_CODE);

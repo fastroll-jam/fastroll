@@ -3,7 +3,7 @@ use crate::{
     error::NetworkError,
     peers::{AllValidatorPeers, Builders, LocalNodeRole, PeerConnection, ValidatorPeer},
     streams::{
-        ce_streams::responder::CeStreamResponder,
+        ce_streams::responder::{reject_stream, CeStreamResponder},
         stream_kinds::{CeStreamKind, StreamKind, UpStreamKind},
         up_streams::{UpStreamHandle, UpStreamHandler},
     },
@@ -143,7 +143,7 @@ impl NetworkManager {
     #[allow(clippy::too_many_arguments)]
     async fn handle_all_streams(
         conn: quinn::Connection,
-        send_stream: quinn::SendStream,
+        mut send_stream: quinn::SendStream,
         mut recv_stream: quinn::RecvStream,
         block_import_mpsc_sender: mpsc::Sender<Block>,
         node_storage: Arc<NodeStorage>,
@@ -153,7 +153,9 @@ impl NetworkManager {
         let stream_kind = match Self::read_stream_kind(&mut recv_stream).await {
             Ok(stream_kind) => stream_kind,
             Err(e) => {
-                tracing::error!("Failed to read a single-byte stream-kind identifier: {e}");
+                // A dropped stream would finish its send half, which the peer reads as a clean FIN
+                tracing::debug!("Rejecting a stream of an unknown or unreadable kind: {e}");
+                reject_stream(&mut send_stream, &mut recv_stream);
                 return;
             }
         };
@@ -323,44 +325,13 @@ impl NetworkManager {
             &socket_addr,
         );
 
-        tokio::spawn(async move {
-            while let Ok((send_stream, mut recv_stream)) = conn.accept_bi().await {
-                let stream_kind = match Self::read_stream_kind(&mut recv_stream).await {
-                    Ok(stream_kind) => stream_kind,
-                    Err(e) => {
-                        tracing::error!("Failed to read a single-byte stream-kind identifier: {e}");
-                        continue;
-                    }
-                };
-
-                let block_import_mpsc_sender_cloned = block_import_mpsc_sender.clone();
-                let all_peers_cloned = all_peers.clone();
-                let node_storage_cloned = storage.clone();
-
-                match stream_kind {
-                    StreamKind::UP(stream_kind) => {
-                        Self::run_up_stream_handler(
-                            conn.clone(),
-                            stream_kind,
-                            send_stream,
-                            recv_stream,
-                            block_import_mpsc_sender_cloned,
-                            all_peers_cloned,
-                            &socket_addr,
-                        );
-                    }
-                    StreamKind::CE(stream_kind) => {
-                        Self::run_ce_stream_responder(
-                            stream_kind,
-                            send_stream,
-                            recv_stream,
-                            node_storage_cloned,
-                        )
-                        .await;
-                    }
-                }
-            }
-        });
+        tokio::spawn(Self::accept_streams(
+            conn,
+            socket_addr,
+            block_import_mpsc_sender,
+            all_peers,
+            storage,
+        ));
         Ok(())
     }
 
