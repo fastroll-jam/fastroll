@@ -74,7 +74,7 @@ async-trait = "0.1.92"
 base32 = "0.5.1"
 blake2 = "0.10.6"
 bitvec = { version = "1.0.1", features = ["serde"] }
-clap = { version = "4.5.45", default-features = false, features = ["derive", "std", "help", "usage"] }
+clap = { version = "4.6.10", default-features = false, features = ["derive", "std", "help", "usage"] }
 criterion = { version = "0.7.0", features = ["html_reports"] }
 dashmap = "6.1.0"
 ed25519-consensus = "2.1.0"
@@ -83,24 +83,24 @@ hex = "0.4.3"
 mini-moka = "0.10.3"
 paste = "1.0.15"
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring", "bloom"] }
-quote = "1.0.40"
-rand = "0.8.5"
+quote = "1.0.47"
+rand = "0.8.8"
 rayon = "1.11.0"
-reed-solomon-simd = "3.0.1"
+reed-solomon-simd = "3.1.0"
 rcgen = { version = "0.13.2", default-features = false, features = ["ring"] }
 rocksdb = { version = "0.24.0", default-features = false, features = ["snappy"] }
 rustls = { version = "0.23.47", default-features = false, features = ["std"] }
-serde = { version = "1.0.219", features = ["derive"] }
-serde_json = "1.0.143"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 sha3 = "0.10.8"
 syn = { version = "2.0.106", features = ["full", "extra-traits"] }
-tempfile = "3.21.0"
+tempfile = "3.27.0"
 thiserror = "2.0.16"
-time = { version = "0.3.41", features = ["macros", "local-offset"] }
-tokio = { version = "1.47.1", features = ["rt", "rt-multi-thread", "time", "sync", "macros", "net", "io-util"] }
+time = { version = "0.3.55", features = ["macros", "local-offset"] }
+tokio = { version = "1.55.0", features = ["rt", "rt-multi-thread", "time", "sync", "macros", "net", "io-util"] }
 tracing = "0.1.41"
 tracing-flame = "0.2.0"
-tracing-subscriber = { version = "0.3.19", features = ["std", "fmt", "time", "env-filter"] }
+tracing-subscriber = { version = "0.3.24", features = ["std", "fmt", "time", "env-filter"] }
 zeroize = "1.8.1"
 
 [profile.ci]
