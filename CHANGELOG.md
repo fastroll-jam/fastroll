@@ -14,6 +14,10 @@ Notable changes to FastRoll, per release. The format is based on [Keep a Changel
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-12-21
+
+Graypaper: 0.8.1
+
 ### Changed
 
 - Update workspace dependencies, including the erasure coding backend
@@ -509,7 +513,8 @@ Graypaper: 0.7.0
 
 - First public binary release of the fuzz target
 
-[Unreleased]: https://github.com/fastroll-jam/fastroll/compare/v0.3.4...HEAD
+[Unreleased]: https://github.com/fastroll-jam/fastroll/compare/v0.3.5...HEAD
+[0.3.5]: https://github.com/fastroll-jam/fastroll/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/fastroll-jam/fastroll/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/fastroll-jam/fastroll/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/fastroll-jam/fastroll/compare/v0.3.1...v0.3.2
