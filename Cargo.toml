@@ -82,14 +82,14 @@ futures = "0.3.31"
 hex = "0.4.3"
 mini-moka = "0.10.3"
 paste = "1.0.15"
-quinn = { version = "0.11.8", default-features = false, features = ["runtime-tokio", "rustls-ring", "bloom"] }
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring", "bloom"] }
 quote = "1.0.40"
 rand = "0.8.5"
 rayon = "1.11.0"
 reed-solomon-simd = "3.0.1"
 rcgen = { version = "0.13.2", default-features = false, features = ["ring"] }
 rocksdb = { version = "0.24.0", default-features = false, features = ["snappy"] }
-rustls = { version = "0.23.31", default-features = false, features = ["std"] }
+rustls = { version = "0.23.47", default-features = false, features = ["std"] }
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0.143"
 sha3 = "0.10.8"

@@ -14,6 +14,10 @@ Notable changes to FastRoll, per release. The format is based on [Keep a Changel
 
 ## [Unreleased]
 
+### Fixed
+
+- Update the QUIC, TLS and byte-buffer dependencies to address published security vulnerabilities
+
 ## [0.3.4] - 2026-12-21
 
 Graypaper: 0.8.1
