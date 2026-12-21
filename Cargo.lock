@@ -1091,8 +1091,6 @@ dependencies = [
  "criterion",
  "fr-clock",
  "fr-fuzz",
- "fr-node",
- "fr-test-utils",
  "tokio",
 ]
 
@@ -1243,7 +1241,6 @@ dependencies = [
  "fr-extrinsics",
  "fr-node",
  "fr-pvm-core",
- "fr-pvm-interface",
  "fr-pvm-types",
  "fr-state",
  "fr-storage",

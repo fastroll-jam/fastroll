@@ -15,7 +15,6 @@ fr-config = { workspace = true }
 fr-extrinsics = { workspace = true }
 fr-node = { workspace = true }
 fr-pvm-core = { workspace = true }
-fr-pvm-interface = { workspace = true }
 fr-pvm-types = { workspace = true }
 fr-state = { workspace = true }
 fr-storage = { workspace = true }
