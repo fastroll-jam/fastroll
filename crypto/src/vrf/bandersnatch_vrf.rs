@@ -9,7 +9,7 @@ use crate::{
     },
 };
 use ark_vrf::{
-    suites::bandersnatch::{Public, Secret},
+    suites::bandersnatch::{PublicKey, SecretKey},
     CanonicalDeserializeExact,
 };
 use fr_common::{ByteArray, ByteEncodable, Hash32, ValidatorIndex};
@@ -21,7 +21,7 @@ pub struct VrfProver {
 
 impl VrfProver {
     pub fn from_secret_key(secret_key: &BandersnatchSecretKey) -> Result<Self, CryptoError> {
-        let sk = Secret::deserialize_compressed_exact(secret_key.as_slice())?;
+        let sk = SecretKey::deserialize_compressed_exact(secret_key.as_slice())?;
         Ok(Self {
             core: ThinVrfProverCore::new(sk),
         })
@@ -51,7 +51,7 @@ impl VrfVerifier {
             context,
             message,
             signature.as_slice(),
-            Public::deserialize_compressed_exact(public_key.as_slice())
+            PublicKey::deserialize_compressed_exact(public_key.as_slice())
                 .map_err(|_| CryptoError::BandersnatchDecodeError)?,
         )
         .map(Hash32::new)
@@ -70,7 +70,7 @@ impl RingVrfProver {
     ) -> Result<Self, CryptoError> {
         let ring = validator_set_to_bandersnatch_ring(&validator_set)?;
         let prover = author_index as usize;
-        let secret = Secret::deserialize_compressed_exact(secret_key.as_slice())?;
+        let secret = SecretKey::deserialize_compressed_exact(secret_key.as_slice())?;
 
         Ok(Self {
             core: RingVrfProverCore::new(ring, prover, secret),
@@ -241,7 +241,7 @@ mod tests {
             context,
             &message,
             signature.as_slice(),
-            Public::deserialize_compressed_unchecked_exact(public_key.as_slice())?,
+            PublicKey::deserialize_compressed_unchecked_exact(public_key.as_slice())?,
         )?;
         assert!(matches!(
             VrfVerifier::verify_vrf(context, &message, &signature, &public_key),

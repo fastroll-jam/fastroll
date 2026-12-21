@@ -9,8 +9,8 @@ use ark_vrf::{
     CanonicalDeserializeExact,
 };
 use bandersnatch::{
-    Input, Output, PcsParams, Public, RingCommitment, RingProof, RingSetup, Secret, ThinProof,
-    VrfIo,
+    Input, IoPair, Output, PcsParams, PublicKey, RingCommitment, RingProof, RingSetup, SecretKey,
+    ThinProof,
 };
 use fr_common::MAX_VALIDATOR_COUNT;
 use tracing::instrument;
@@ -62,19 +62,18 @@ fn vrf_input_point(vrf_input_data: &[u8]) -> Result<Input, CryptoError> {
 }
 
 /// Thin VRF prover actor.
-/// TODO: Crypto: Zeroize
 pub(crate) struct ThinVrfProverCore {
-    secret: Secret,
+    secret: SecretKey,
 }
 
 impl ThinVrfProverCore {
-    pub(crate) fn new(secret: Secret) -> Self {
+    pub(crate) fn new(secret: SecretKey) -> Self {
         Self { secret }
     }
 
     pub(crate) fn from_seed(seed: &[u8; 32]) -> Self {
         Self {
-            secret: Secret::from_seed(*seed),
+            secret: SecretKey::from_seed(*seed),
         }
     }
 
@@ -89,7 +88,7 @@ impl ThinVrfProverCore {
         vrf_input_data: &[u8],
         aux_data: &[u8],
     ) -> Result<Vec<u8>, CryptoError> {
-        let io = self.secret.vrf_io(vrf_input_point(vrf_input_data)?);
+        let io = self.secret.io_pair(vrf_input_point(vrf_input_data)?);
         let proof = ThinProof::prove(io, aux_data, &self.secret);
 
         let signature = ThinVrfSignature {
@@ -103,15 +102,14 @@ impl ThinVrfProverCore {
 }
 
 /// Ring VRF prover actor.
-/// TODO: Crypto: Zeroize
 pub(crate) struct RingVrfProverCore {
     prover_idx: usize,
-    secret: Secret,
-    ring: Vec<Public>,
+    secret: SecretKey,
+    ring: Vec<PublicKey>,
 }
 
 impl RingVrfProverCore {
-    pub(crate) fn new(ring: Vec<Public>, prover_idx: usize, secret: Secret) -> Self {
+    pub(crate) fn new(ring: Vec<PublicKey>, prover_idx: usize, secret: SecretKey) -> Self {
         Self {
             prover_idx,
             secret,
@@ -119,10 +117,10 @@ impl RingVrfProverCore {
         }
     }
 
-    pub(crate) fn from_seed(ring: Vec<Public>, prover_idx: usize, seed: &[u8; 32]) -> Self {
+    pub(crate) fn from_seed(ring: Vec<PublicKey>, prover_idx: usize, seed: &[u8; 32]) -> Self {
         Self {
             prover_idx,
-            secret: Secret::from_seed(*seed),
+            secret: SecretKey::from_seed(*seed),
             ring,
         }
     }
@@ -137,7 +135,7 @@ impl RingVrfProverCore {
         vrf_input_data: &[u8],
         aux_data: &[u8],
     ) -> Result<Vec<u8>, CryptoError> {
-        let io = self.secret.vrf_io(vrf_input_point(vrf_input_data)?);
+        let io = self.secret.io_pair(vrf_input_point(vrf_input_data)?);
 
         // Proof construction
         let setup = ring_setup()?;
@@ -170,11 +168,11 @@ impl ThinVrfVerifierCore {
         vrf_input_data: &[u8],
         aux_data: &[u8],
         signature: &[u8],
-        public: Public,
+        public: PublicKey,
     ) -> Result<[u8; 32], CryptoError> {
         let signature = ThinVrfSignature::deserialize_compressed_exact(signature)?;
 
-        let io = VrfIo {
+        let io = IoPair {
             input: vrf_input_point(vrf_input_data)?,
             output: signature.output,
         };
@@ -199,11 +197,11 @@ impl ThinVrfVerifierCore {
 pub(crate) struct RingVrfVerifierCore {
     pub(crate) commitment: RingCommitment,
     #[allow(dead_code)]
-    ring: Vec<Public>,
+    ring: Vec<PublicKey>,
 }
 
 impl RingVrfVerifierCore {
-    pub(crate) fn new(ring: Vec<Public>) -> Result<Self, CryptoError> {
+    pub(crate) fn new(ring: Vec<PublicKey>) -> Result<Self, CryptoError> {
         let verifier_key = ring_setup()?.verifier_key(&ring)?;
         let commitment = verifier_key.commitment(); // The Ring Root
         Ok(Self { ring, commitment })
@@ -235,7 +233,7 @@ impl RingVrfVerifierCore {
     ) -> Result<[u8; 32], CryptoError> {
         let signature = RingVrfSignature::deserialize_compressed_exact(signature)?;
 
-        let io = VrfIo {
+        let io = IoPair {
             input: vrf_input_point(vrf_input_data)?,
             output: signature.output,
         };
@@ -266,12 +264,14 @@ mod tests {
     const CONTEXT: &[u8] = b"vrf context";
 
     /// Builds an I/O pair of `secret` whose output is outside the prime subgroup, by adding the point `(0, -1)` of order 2.
-    fn io_with_output_outside_prime_subgroup(secret: &Secret) -> Result<VrfIo, CryptoError> {
+    fn io_with_output_outside_prime_subgroup(secret: &SecretKey) -> Result<IoPair, CryptoError> {
         let input = vrf_input_point(CONTEXT)?;
-        let output = secret.output(input).point();
-        Ok(VrfIo {
+        let output = secret.output(input).into_affine();
+        let outside_subgroup = AffinePoint::new_unchecked(-output.x, -output.y);
+        let encoded = encode(&outside_subgroup)?;
+        Ok(IoPair {
             input,
-            output: Output::from_affine_unchecked(AffinePoint::new_unchecked(-output.x, -output.y)),
+            output: Output::deserialize_compressed_unchecked(encoded.as_slice())?,
         })
     }
 
@@ -283,13 +283,13 @@ mod tests {
 
     #[test]
     fn test_thin_vrf_rejects_output_outside_prime_subgroup() -> Result<(), Box<dyn Error>> {
-        let secret = Secret::from_seed([0; 32]);
+        let secret = SecretKey::from_seed([0; 32]);
         let io = io_with_output_outside_prime_subgroup(&secret)?;
 
         // Take a proof that only the validation of the output rejects.
         let (message, proof) = (0..u8::MAX)
             .map(|message| ([message], ThinProof::prove(io, [message], &secret)))
-            .find(|(message, proof)| proof.verify(io, message, &secret.public()).is_ok())
+            .find(|(message, proof)| proof.verify(io, message, &secret.public_key()).is_ok())
             .ok_or("No proof verifies without the validation of the output")?;
         let signature = encode(&ThinVrfSignature {
             output: io.output,
@@ -300,7 +300,7 @@ mod tests {
             CONTEXT,
             &message,
             &signature,
-            secret.public()
+            secret.public_key()
         )
         .is_err());
         Ok(())
@@ -308,9 +308,9 @@ mod tests {
 
     #[test]
     fn test_ring_vrf_rejects_output_outside_prime_subgroup() -> Result<(), Box<dyn Error>> {
-        let secret = Secret::from_seed([0; 32]);
+        let secret = SecretKey::from_seed([0; 32]);
         let io = io_with_output_outside_prime_subgroup(&secret)?;
-        let ring = vec![secret.public()];
+        let ring = vec![secret.public_key()];
         let (prover_key, verifier_key) = ring_setup()?.keys(&ring)?;
         let ring_context = ring_setup()?.ring_context();
         let prover = ring_context.ring_prover(prover_key, 0);
