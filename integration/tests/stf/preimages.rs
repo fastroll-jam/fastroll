@@ -1,9 +1,20 @@
 //! Preimages state transition integration tests
 use async_trait::async_trait;
 use fr_asn_types::preimages::*;
-use fr_block::{header_db::BlockHeaderDB, types::block::BlockHeader};
-use fr_common::{LookupsKey, PreimagesKey};
-use fr_state::{error::StateManagerError, manager::StateManager, types::Timeslot};
+use fr_block::{
+    header_db::BlockHeaderDB,
+    types::{block::BlockHeader, extrinsics::Extrinsics},
+};
+use fr_common::{LookupsKey, PreimagesKey, ValidatorIndex, MAX_VALIDATOR_COUNT};
+use fr_crypto::types::{ValidatorKey, ValidatorKeySet, ValidatorKeys};
+use fr_pvm_types::stats::AccumulateStats;
+use fr_state::{
+    error::StateManagerError,
+    manager::StateManager,
+    types::{
+        ActiveSet, EpochValidatorStats, OnChainStatistics, ServiceStats, Timeslot, ValidatorStats,
+    },
+};
 use fr_test_utils::{
     err_map::preimages::map_error_to_custom_code,
     generate_typed_tests,
@@ -13,10 +24,17 @@ use fr_transition::{
     error::TransitionError,
     state::{
         services::{transition_services_integrate_preimages, AccountStateChanges},
+        statistics::transition_onchain_statistics,
         timeslot::transition_timeslot,
     },
 };
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashSet},
+    sync::Arc,
+};
+
+/// The 0-based index of the block author among the placeholder validators of the harness.
+const PLACEHOLDER_AUTHOR_INDEX: ValidatorIndex = 0;
 
 struct PreimagesTest;
 
@@ -60,13 +78,35 @@ impl StateTransitionTest for PreimagesTest {
         // Additionally, initialize the timeslot state cache
         state_manager.add_timeslot(Timeslot::new(0)).await?;
 
+        // The vectors hold neither `κ'` nor `π_V`, which the statistics transition reads to credit the block author.
+        // `MAX_VALIDATOR_COUNT` placeholder validators with zeroed `π_V` stand in for them.
+        let placeholder_active_set = ActiveSet(ValidatorKeySet(ValidatorKeys::try_from(vec![
+            ValidatorKey::default();
+            MAX_VALIDATOR_COUNT
+        ])?));
+        let pre_onchain_stats = OnChainStatistics {
+            validator_stats: ValidatorStats {
+                curr: EpochValidatorStats::zeroed(MAX_VALIDATOR_COUNT)?,
+                ..Default::default()
+            },
+            service_stats: ServiceStats::from(test_pre_state.statistics.clone()),
+            ..Default::default()
+        };
+        state_manager.add_active_set(placeholder_active_set).await?;
+        state_manager
+            .add_onchain_statistics(pre_onchain_stats)
+            .await?;
+
         Ok(())
     }
 
     fn convert_input_type(test_input: &Self::Input) -> Result<Self::JamInput, TransitionError> {
         // Convert ASN Input into FastRoll types.
         Ok(JamInput {
-            extrinsic: test_input.preimages.clone().into(),
+            extrinsics: Extrinsics {
+                preimages: test_input.preimages.clone().into(),
+                ..Default::default()
+            },
             slot: Timeslot::new(test_input.slot),
         })
     }
@@ -79,7 +119,27 @@ impl StateTransitionTest for PreimagesTest {
     ) -> Result<Self::JamTransitionOutput, TransitionError> {
         // Run state transitions.
         transition_timeslot(state_manager.clone(), &jam_input.slot).await?;
-        transition_services_integrate_preimages(state_manager, &jam_input.extrinsic).await
+        let account_state_changes = transition_services_integrate_preimages(
+            state_manager.clone(),
+            &jam_input.extrinsics.preimages,
+        )
+        .await?;
+
+        // The block holds no reports and accumulates nothing, so `π'_S` holds only the provision statistics `p`.
+        // An epoch change from the placeholder prior timeslot would touch only the validator statistics, which the vectors do not hold.
+        let epoch_progressed = false;
+        transition_onchain_statistics(
+            state_manager,
+            epoch_progressed,
+            PLACEHOLDER_AUTHOR_INDEX,
+            &jam_input.extrinsics,
+            &[],
+            &HashSet::new(),
+            AccumulateStats::default(),
+        )
+        .await?;
+
+        Ok(account_state_changes)
     }
 
     fn map_error_code(e: TransitionError) -> Self::ErrorCode {
@@ -162,8 +222,11 @@ impl StateTransitionTest for PreimagesTest {
             });
         }
 
+        let curr_service_stats = state_manager.get_onchain_statistics().await?.service_stats;
+
         Ok(State {
             accounts: curr_accounts,
+            statistics: curr_service_stats.into(),
         })
     }
 }

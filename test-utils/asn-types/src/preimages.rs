@@ -1,5 +1,7 @@
-use crate::common::{AsnOpaqueHash, AsnPreimagesXt, AsnServiceId, AsnTimeSlot};
-use fr_block::types::extrinsics::preimages::PreimagesXt;
+use crate::common::{
+    AsnOpaqueHash, AsnPreimagesXt, AsnServiceActivityRecords, AsnServiceId, AsnTimeSlot,
+};
+use fr_block::types::extrinsics::Extrinsics;
 use fr_common::{ByteSequence, LookupsKey, Octets, PreimagesKey};
 use fr_state::types::{
     AccountLookupsEntry, AccountLookupsEntryTimeslots, AccountPreimagesEntry, Timeslot,
@@ -117,6 +119,8 @@ pub type AsnServices = Vec<AsnAccountsMapEntry>;
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct State {
     pub accounts: AsnServices,
+    /// Service statistics `π_S`, which the vectors fill only with the provision statistics `p` from the preimages extrinsic.
+    pub statistics: AsnServiceActivityRecords,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -126,7 +130,8 @@ pub struct Input {
 }
 
 pub struct JamInput {
-    pub extrinsic: PreimagesXt,
+    /// Block extrinsics holding only the preimages extrinsic `E_P`, which the statistics transition reads as a whole.
+    pub extrinsics: Extrinsics,
     pub slot: Timeslot,
 }
 
