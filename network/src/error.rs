@@ -1,5 +1,6 @@
 use fr_block::types::block::BlockHeaderError;
 use fr_codec::JamCodecError;
+use fr_common::BlockHeaderHash;
 use fr_crypto::error::CryptoError;
 use fr_storage::node_storage::NodeStorageError;
 use quinn::{
@@ -63,4 +64,9 @@ pub enum NetworkError {
     EmptyBlockResponse,
     #[error("The block response holds more blocks than the {max_blocks} requested")]
     TooManyBlocksInResponse { max_blocks: u32 },
+    #[error("The block response references {actual_hash} where {expected_hash} was expected")]
+    UnexpectedBlockInResponse {
+        expected_hash: BlockHeaderHash,
+        actual_hash: BlockHeaderHash,
+    },
 }

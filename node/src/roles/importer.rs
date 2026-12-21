@@ -157,6 +157,7 @@ impl BlockImporter {
         with_ancestors: bool,
         block_commit_mode: BlockCommitMode,
     ) -> Result<BlockImportOutput, BlockImportError> {
+        let is_genesis = block.is_genesis();
         let header = block.header.clone();
         let header_hash = header.hash()?;
         tracing::info!(
@@ -176,7 +177,10 @@ impl BlockImporter {
                 .await?;
             // Store the block header to the block header DB & ancestor set
             let header_db = storage.header_db();
-            header_db.insert_header(header_hash, header).await?;
+            header_db.insert_header(header_hash, header.clone()).await?;
+            if !is_genesis {
+                header_db.set_best_header(header);
+            }
         }
 
         Ok(block_import_output)
@@ -199,14 +203,7 @@ impl BlockImporter {
         // Validate header fields (prior to STF)
         Self::validate_block_header_prior_stf(&storage, block).await?;
         // Re-execute STF
-        let output =
-            Self::run_state_transition(&storage, block, with_ancestors, block_commit_mode).await?;
-
-        // Set best header
-        if matches!(block_commit_mode, BlockCommitMode::Immediate) {
-            storage.header_db().set_best_header(block.header.clone());
-        }
-        Ok(output)
+        Self::run_state_transition(&storage, block, with_ancestors, block_commit_mode).await
     }
 
     /// Note: Currently, each STF validates Xt types as well. Up-front Xt validations might work

@@ -49,21 +49,14 @@ impl NodeServerTrait for NodeStorage {
         direction: BlockRequestDirection,
         max_blocks: u32,
     ) -> Result<Vec<Block>, NodeStorageError> {
-        // An unknown start block fails the request even when no block is asked for
-        let start_header = self.get_header(header_hash).await?;
-        if max_blocks == 0 {
-            return Ok(Vec::new());
+        let headers = self
+            .get_block_headers(header_hash, direction, max_blocks)
+            .await?;
+        let mut blocks = Vec::with_capacity(headers.len());
+        for header in headers {
+            blocks.push(self.block_with_extrinsics(header).await?);
         }
-        match direction {
-            BlockRequestDirection::AscendingExclusive => {
-                self.get_blocks_ascending_exclusive(header_hash, &start_header, max_blocks)
-                    .await
-            }
-            BlockRequestDirection::DescendingInclusive => {
-                self.get_blocks_descending_inclusive(header_hash, start_header, max_blocks)
-                    .await
-            }
-        }
+        Ok(blocks)
     }
 }
 
@@ -133,6 +126,30 @@ impl NodeStorage {
         })
     }
 
+    /// Gets the best-chain headers in response order for a block request.
+    pub async fn get_block_headers(
+        &self,
+        header_hash: &BlockHeaderHash,
+        direction: BlockRequestDirection,
+        max_blocks: u32,
+    ) -> Result<Vec<BlockHeader>, NodeStorageError> {
+        // An unknown start block fails the request even when no block is asked for
+        let start_header = self.get_header(header_hash).await?;
+        if max_blocks == 0 {
+            return Ok(Vec::new());
+        }
+        match direction {
+            BlockRequestDirection::AscendingExclusive => {
+                self.get_blocks_ascending_exclusive(header_hash, &start_header, max_blocks)
+                    .await
+            }
+            BlockRequestDirection::DescendingInclusive => {
+                self.get_blocks_descending_inclusive(header_hash, start_header, max_blocks)
+                    .await
+            }
+        }
+    }
+
     /// Gets the descendants of the block `header_hash` on the best chain, from its child upward, up to `max_blocks` blocks.
     /// Walks the best chain back from the best block and keeps the `max_blocks` headers nearest the start.
     /// Headers are keyed by hash only, so this reads one header per block between the start and the best block, however small `max_blocks` is.
@@ -141,7 +158,7 @@ impl NodeStorage {
         header_hash: &BlockHeaderHash,
         start_header: &BlockHeader,
         max_blocks: u32,
-    ) -> Result<Vec<Block>, NodeStorageError> {
+    ) -> Result<Vec<BlockHeader>, NodeStorageError> {
         let best_header = self.header_db.get_best_header();
         if &best_header.hash()? == header_hash {
             return Ok(Vec::new());
@@ -168,11 +185,7 @@ impl NodeStorage {
                 .ok_or_else(not_in_best_chain)?;
         }
 
-        let mut blocks = Vec::with_capacity(nearest_descendant_headers.len());
-        for header in nearest_descendant_headers {
-            blocks.push(self.block_with_extrinsics(header).await?);
-        }
-        Ok(blocks)
+        Ok(nearest_descendant_headers.into())
     }
 
     /// Gets the block `header_hash` of the best chain and then its ancestors, up to `max_blocks` blocks or down to the genesis block.
@@ -181,17 +194,17 @@ impl NodeStorage {
         header_hash: &BlockHeaderHash,
         start_header: BlockHeader,
         max_blocks: u32,
-    ) -> Result<Vec<Block>, NodeStorageError> {
+    ) -> Result<Vec<BlockHeader>, NodeStorageError> {
         if !self.is_in_best_chain(header_hash, &start_header).await? {
             return Err(NodeStorageError::BlockNotInBestChain(header_hash.to_hex()));
         }
 
-        let mut blocks = Vec::new();
+        let mut headers = Vec::new();
         let mut header = start_header;
         loop {
             let parent_hash = header.parent_hash().clone();
-            blocks.push(self.block_with_extrinsics(header).await?);
-            if blocks.len() == max_blocks as usize {
+            headers.push(header);
+            if headers.len() == max_blocks as usize {
                 break;
             }
             // The parent of the genesis block is absent
@@ -200,7 +213,7 @@ impl NodeStorage {
             };
             header = parent_header;
         }
-        Ok(blocks)
+        Ok(headers)
     }
 
     /// Checks whether the block `header_hash` is on the best chain.
@@ -234,7 +247,10 @@ impl NodeStorage {
     }
 
     /// Builds the block of `header` with its extrinsics from the `XtDB`, failing if they are absent.
-    async fn block_with_extrinsics(&self, header: BlockHeader) -> Result<Block, NodeStorageError> {
+    pub async fn block_with_extrinsics(
+        &self,
+        header: BlockHeader,
+    ) -> Result<Block, NodeStorageError> {
         let xt_hash = header.extrinsic_hash();
         let extrinsics = self
             .xt_db

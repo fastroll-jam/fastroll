@@ -11,10 +11,7 @@ use async_trait::async_trait;
 use fr_block::types::block::Block;
 use fr_codec::prelude::*;
 use fr_common::{BlockHeaderHash, HASH_SIZE};
-use fr_storage::{
-    node_storage::NodeStorage,
-    server_trait::{BlockRequestDirection, NodeServerTrait},
-};
+use fr_storage::{node_storage::NodeStorage, server_trait::BlockRequestDirection};
 
 /// Size of an encoded block request, which holds the header hash, the direction byte and the 4-byte maximum block count.
 pub const BLOCK_REQUEST_ENCODED_SIZE: usize = HASH_SIZE + 1 + 4;
@@ -25,7 +22,7 @@ pub const MAX_BLOCKS_PER_BLOCK_RESPONSE: u32 = 128;
 
 /// The largest block response message content that this node reads, and the size up to which it adds blocks to a response.
 /// JAMNP-S and the GP set no limit, so the value is FastRoll's own.
-/// A response always holds its first block, even one larger than this.
+/// A first block exceeding this limit causes the request to be rejected.
 pub const MAX_BLOCK_RESPONSE_SIZE: usize = 64 * 1024 * 1024;
 
 /// Arguments of a CE 128 block request, sent by the initiator as one message.
@@ -72,24 +69,40 @@ impl CeStream for BlockRequest {
     const MAX_RESPONSE_SIZE: usize = MAX_BLOCK_RESPONSE_SIZE;
 
     type InitArgs = BlockRequestInitArgs;
-    type RespArgs = Vec<Block>;
     type RespType = Vec<Block>;
     type Storage = NodeStorage;
 
     /// Decodes the blocks of a response, which are encoded back to back with their count implied by the message size.
-    /// Rejects a response with more blocks than requested.
+    /// Checks the requested count, starting point and direction of the blocks.
     fn decode_response(
         init_args: &Self::InitArgs,
         mut response: &[u8],
     ) -> Result<Self::RespType, NetworkError> {
         let mut blocks = Vec::new();
+        let mut expected_hash = init_args.header_hash.clone();
         while !response.is_empty() {
             if blocks.len() == init_args.max_blocks as usize {
                 return Err(NetworkError::TooManyBlocksInResponse {
                     max_blocks: init_args.max_blocks,
                 });
             }
-            blocks.push(Block::decode(&mut response)?);
+            let block = Block::decode(&mut response)?;
+            let (matching_hash, next_expected_hash) = match init_args.direction {
+                BlockRequestDirection::AscendingExclusive => {
+                    (block.header.parent_hash().clone(), block.header.hash()?)
+                }
+                BlockRequestDirection::DescendingInclusive => {
+                    (block.header.hash()?, block.header.parent_hash().clone())
+                }
+            };
+            if matching_hash != expected_hash {
+                return Err(NetworkError::UnexpectedBlockInResponse {
+                    expected_hash,
+                    actual_hash: matching_hash,
+                });
+            }
+            expected_hash = next_expected_hash;
+            blocks.push(block);
         }
         Ok(blocks)
     }
@@ -104,27 +117,19 @@ impl CeStream for BlockRequest {
         Ok(BlockRequestInitArgs::decode(&mut request)?)
     }
 
-    /// Gets the requested blocks of the best chain, at most `MAX_BLOCKS_PER_BLOCK_RESPONSE` of them.
+    /// Encodes up to `MAX_BLOCKS_PER_BLOCK_RESPONSE` blocks of the best chain.
     async fn process(
         storage: &Self::Storage,
         init_args: Self::InitArgs,
-    ) -> Result<Self::RespArgs, NetworkError> {
+    ) -> Result<Vec<u8>, NetworkError> {
         let max_blocks = init_args.max_blocks.min(MAX_BLOCKS_PER_BLOCK_RESPONSE);
-        Ok(storage
-            .get_blocks(&init_args.header_hash, init_args.direction, max_blocks)
-            .await?)
-    }
-
-    /// Encodes the blocks back to back.
-    /// Leaves out the blocks from the first one that would make the response larger than `MAX_BLOCK_RESPONSE_SIZE`.
-    fn encode_response_args(blocks: Self::RespArgs) -> Result<Vec<u8>, NetworkError> {
+        let headers = storage
+            .get_block_headers(&init_args.header_hash, init_args.direction, max_blocks)
+            .await?;
         let mut response = Vec::new();
-        for block in &blocks {
-            let response_size_before_block = response.len();
-            block.encode_to(&mut response)?;
-            // The first block is always sent
-            if response_size_before_block > 0 && response.len() > MAX_BLOCK_RESPONSE_SIZE {
-                response.truncate(response_size_before_block);
+        for header in headers {
+            let block = storage.block_with_extrinsics(header).await?;
+            if !append_block(&mut response, &block, MAX_BLOCK_RESPONSE_SIZE)? {
                 break;
             }
         }
@@ -132,11 +137,61 @@ impl CeStream for BlockRequest {
     }
 }
 
+/// Adds a whole block to the response if it fits. Reports whether it was added.
+fn append_block(
+    response: &mut Vec<u8>,
+    block: &Block,
+    max_response_size: usize,
+) -> Result<bool, NetworkError> {
+    let previous_len = response.len();
+    block.encode_to(response)?;
+    let size = response.len();
+    if size <= max_response_size {
+        return Ok(true);
+    }
+    response.truncate(previous_len);
+    if previous_len == 0 {
+        return Err(NetworkError::MessageTooLarge {
+            size,
+            max: max_response_size,
+        });
+    }
+    Ok(false)
+}
+
 #[cfg(test)]
 mod block_request_codec_tests {
     use super::*;
+    use fr_block::types::block::BlockHeader;
     use fr_common::ByteEncodable;
     use std::error::Error;
+
+    fn encode_blocks(blocks: &[Block]) -> Result<Vec<u8>, JamCodecError> {
+        let mut response = Vec::new();
+        for block in blocks {
+            block.encode_to(&mut response)?;
+        }
+        Ok(response)
+    }
+
+    #[test]
+    fn test_block_response_size_limit() -> Result<(), Box<dyn Error>> {
+        let block = Block::default();
+        let encoded_block = block.encode()?;
+        let exact_limit = encoded_block.len();
+        let mut response = Vec::new();
+        assert!(append_block(&mut response, &block, exact_limit)?);
+        assert!(!append_block(&mut response, &block, exact_limit)?);
+        assert_eq!(response, encoded_block);
+
+        response.clear();
+        assert!(matches!(
+            append_block(&mut response, &block, exact_limit - 1),
+            Err(NetworkError::MessageTooLarge { .. })
+        ));
+        assert!(response.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn test_block_request_init_args_codec() -> Result<(), Box<dyn Error>> {
@@ -166,10 +221,16 @@ mod block_request_codec_tests {
 
     #[test]
     fn test_block_response_decoding() -> Result<(), Box<dyn Error>> {
-        let blocks = vec![Block::default(), Block::default()];
-        let response = BlockRequest::encode_response_args(blocks.clone())?;
+        let parent = Block::default();
+        let child = Block {
+            header: BlockHeader::from_parent_hash(parent.header.hash()?),
+            ..Block::default()
+        };
+        let child_hash = child.header.hash()?;
+        let blocks = vec![child, parent];
+        let response = encode_blocks(&blocks)?;
         let init_args = |max_blocks| BlockRequestInitArgs {
-            header_hash: BlockHeaderHash::default(),
+            header_hash: child_hash.clone(),
             direction: BlockRequestDirection::DescendingInclusive,
             max_blocks,
         };
@@ -178,6 +239,33 @@ mod block_request_codec_tests {
             BlockRequest::decode_response(&init_args(2), &response)?,
             blocks
         );
+        let ascending_request = BlockRequestInitArgs {
+            header_hash: blocks[1].header.parent_hash().clone(),
+            direction: BlockRequestDirection::AscendingExclusive,
+            max_blocks: 2,
+        };
+        let ascending_blocks = vec![blocks[1].clone(), blocks[0].clone()];
+        let ascending_response = encode_blocks(&ascending_blocks)?;
+        assert_eq!(
+            BlockRequest::decode_response(&ascending_request, &ascending_response)?,
+            ascending_blocks
+        );
+        for (request, wrong_direction_response) in [
+            (init_args(2), &ascending_response),
+            (ascending_request, &response),
+        ] {
+            assert!(matches!(
+                BlockRequest::decode_response(&request, wrong_direction_response),
+                Err(NetworkError::UnexpectedBlockInResponse { .. })
+            ));
+        }
+
+        let broken_chain = encode_blocks(&[blocks[0].clone(), blocks[0].clone()])?;
+        assert!(matches!(
+            BlockRequest::decode_response(&init_args(2), &broken_chain),
+            Err(NetworkError::UnexpectedBlockInResponse { .. })
+        ));
+
         // More blocks than requested
         assert!(matches!(
             BlockRequest::decode_response(&init_args(1), &response),

@@ -34,7 +34,6 @@ pub trait CeStream {
     const MAX_RESPONSE_SIZE: usize;
 
     type InitArgs: JamEncode + Send;
-    type RespArgs: Send;
     type RespType: Debug;
     type Storage: NodeServerTrait + Sync;
 
@@ -80,19 +79,15 @@ pub trait CeStream {
         storage: &Self::Storage,
         init_args: Self::InitArgs,
     ) -> Result<(), NetworkError> {
-        let resp_args = Self::process(storage, init_args).await?;
-        let response = Self::encode_response_args(resp_args)?;
+        let response = Self::process(storage, init_args).await?;
         write_message(send_stream, &response).await?;
         send_stream.finish()?;
         Ok(())
     }
 
-    /// Processes a request into the arguments of its response.
+    /// Processes a request into its encoded response message.
     async fn process(
         storage: &Self::Storage,
         init_args: Self::InitArgs,
-    ) -> Result<Self::RespArgs, NetworkError>;
-
-    /// Encodes the arguments of a response into the response message content.
-    fn encode_response_args(args: Self::RespArgs) -> Result<Vec<u8>, NetworkError>;
+    ) -> Result<Vec<u8>, NetworkError>;
 }

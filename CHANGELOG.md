@@ -14,14 +14,17 @@ Notable changes to FastRoll, per release. The format is based on [Keep a Changel
 
 ## [Unreleased]
 
+### Added
+
+- Serve CE 128 block requests in both directions with size-prefixed messages, capped at 128 blocks per response
+- Store imported blocks' extrinsics so that peers can request them, and publish new best blocks after their extrinsics are available
+
 ### Fixed
 
 - Reject a variable-length natural that is not in its shortest form (e.g. `0x80 0x00` for 0), including length prefixes, tags and the sizes of a program blob, since the GP codec gives each value exactly one encoding
 - Reject a bit sequence whose unused bits of the last octet are not zero, e.g. in an assurance bitfield
 - Reject a dictionary whose keys or a set whose elements are not in strictly ascending order, in work reports (segment-root lookup, prerequisites) and in the state (`χ_Z`, `π_S`, `ω`, `ξ`, `ψ`)
 - Reject a service account whose encoded version is not 0
-- Store the extrinsics of an imported block, so that the node can serve the block to its peers, which failed for every block it had not authored
-- Serve CE 128 block requests in both directions with size-prefixed messages, capped at 128 blocks per response, and reset the stream on a malformed request or an unknown block instead of panicking
 
 ## [0.3.3] - 2026-12-18
 
