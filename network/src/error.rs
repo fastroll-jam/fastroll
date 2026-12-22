@@ -12,6 +12,8 @@ use tokio::{sync::mpsc::error::SendError, task::JoinError};
 
 #[derive(Debug, Error)]
 pub enum NetworkError {
+    #[error("Failed to bind QUIC endpoint: {0}")]
+    BindEndpoint(#[from] std::io::Error),
     #[error("JamCodecError: {0}")]
     JamCodecError(#[from] JamCodecError),
     #[error("CryptoError: {0}")]

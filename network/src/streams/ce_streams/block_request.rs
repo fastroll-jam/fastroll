@@ -304,7 +304,7 @@ mod block_request_loopback_tests {
         storage: NodeStorage,
     ) -> Result<(QuicEndpoint, quinn::Connection), Box<dyn Error>> {
         let localhost = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0);
-        let server_endpoint = QuicEndpoint::new(localhost);
+        let server_endpoint = QuicEndpoint::new(localhost)?;
         let SocketAddr::V6(server_addr) = server_endpoint.local_addr()? else {
             return Err("The server endpoint has no IPv6 address".into());
         };
@@ -331,7 +331,7 @@ mod block_request_loopback_tests {
             .await;
         });
 
-        let client_endpoint = QuicEndpoint::new(localhost);
+        let client_endpoint = QuicEndpoint::new(localhost)?;
         let conn = client_endpoint
             .connect(server_addr, &Ed25519PubKey::default())
             .await?;

@@ -12,6 +12,11 @@ require_env() {
     [ -n "$value" ] || fail "$name must be set when JAM_FUZZ is defined"
 }
 
+if [ "${JAM_M2:-}" = 1 ]; then
+    export RUST_LOG="${RUST_LOG:-${JAM_M2_LOG_LEVEL:-info}}"
+    exec /usr/local/bin/fastroll-tiny m2
+fi
+
 if [ "${JAM_FUZZ+x}" ]; then
     require_env JAM_FUZZ_SPEC
     require_env JAM_FUZZ_DATA_PATH

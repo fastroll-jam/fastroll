@@ -46,8 +46,8 @@ pub async fn extend_chain(
             jam_node
                 .curr_epoch_validator_index
                 .ok_or(ChainExtensionError::MissingValidatorIndex)?,
-            jam_node.local_node_info().clone(),
-        )?;
+            jam_node.bandersnatch_secret().clone(),
+        );
 
         let new_header = author
             .author_block_commit_header(jam_node.storage())

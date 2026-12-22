@@ -1,5 +1,6 @@
 use fr_block::types::block::Block;
 use fr_common::ValidatorIndex;
+use fr_crypto::types::BandersnatchSecretKey;
 use fr_network::{
     error::NetworkError,
     manager::{LocalNodeInfo, NetworkManager},
@@ -10,12 +11,14 @@ use tokio::sync::mpsc;
 
 pub mod config;
 pub mod init;
+pub mod m2;
 pub mod runner;
 pub mod ticket_store;
 
 pub struct JamNode {
     pub curr_epoch_validator_index: Option<ValidatorIndex>,
     local_node_info: LocalNodeInfo,
+    bandersnatch_secret: BandersnatchSecretKey,
     storage: Arc<NodeStorage>,
     network_manager: Arc<NetworkManager>,
 }
@@ -23,12 +26,14 @@ pub struct JamNode {
 impl JamNode {
     pub fn new(
         local_node_info: LocalNodeInfo,
+        bandersnatch_secret: BandersnatchSecretKey,
         storage: Arc<NodeStorage>,
         network_manager: Arc<NetworkManager>,
     ) -> Self {
         Self {
             curr_epoch_validator_index: None,
             local_node_info,
+            bandersnatch_secret,
             storage,
             network_manager,
         }
@@ -36,6 +41,10 @@ impl JamNode {
 
     pub fn local_node_info(&self) -> &LocalNodeInfo {
         &self.local_node_info
+    }
+
+    pub fn bandersnatch_secret(&self) -> &BandersnatchSecretKey {
+        &self.bandersnatch_secret
     }
 
     pub fn storage(&self) -> Arc<NodeStorage> {
