@@ -17,7 +17,7 @@ FastRoll is a Rust implementation of a validator node for JAM (Join-Accumulate M
 
 ## Build and Run
 
-The `fastroll` binary currently runs as a fuzz target of the [fuzz protocol](https://github.com/jam-conformance/jam-fuzzing/tree/cddba17d4a0798a7c794e003df0c21140e1fc09a/fuzz-proto). The JAM node runner is under active development and requires dev accounts.
+The `fastroll` binary currently runs as a fuzz target of the [fuzz protocol](https://github.com/jam-conformance/jam-fuzzing/tree/cddba17d4a0798a7c794e003df0c21140e1fc09a/fuzz-proto). The JAM node runner is under active development and accepts embedded dev accounts or an externally supplied genesis and validator identity.
 
 Building requires the stable Rust toolchain and Clang.
 
@@ -54,11 +54,27 @@ docker run --rm \
 
 | Variable | Description |
 |---|---|
-| `JAM_FUZZ` | Runs the fuzz target when defined. Otherwise the container passes its arguments to the `tiny` binary. |
+| `JAM_FUZZ` | Runs the fuzz target when defined, unless `JAM_M2=1` selects the node runner. With neither variable set, the container passes its arguments to the `tiny` binary. |
 | `JAM_FUZZ_SPEC` | Chain spec, `tiny`, `full` or `fuzz`. |
 | `JAM_FUZZ_DATA_PATH` | Data directory, created at startup. |
 | `JAM_FUZZ_SOCK_PATH` | Unix socket path for the fuzzer. Mount its directory to reach it from the host. |
 | `JAM_FUZZ_LOG_LEVEL` | Optional log level, `error`, `warn`, `info`, `debug` or `trace`. An explicit `RUST_LOG` takes precedence. |
+
+### Initialize a node with an M2 chain spec
+
+The `tiny` binary supports the environment contract of [jam-m2-conformance](https://github.com/paritytech/jam-m2-conformance). Run `fastroll m2` with the following environment variables. Set `JAM_M2=1` to select this command automatically in the Docker image.
+
+| Variable | Description |
+|---|---|
+| `JAM_M2_SPEC` | Path to the harness `spec-m2.json` with a JAM-encoded genesis header, raw state entries and matching chain parameters. |
+| `JAM_M2_ED25519_SECRET` | Hex-encoded 32-byte Ed25519 seed. |
+| `JAM_M2_BANDERSNATCH_SECRET` | Hex-encoded 32-byte Bandersnatch seed or the master seed supplied by the M2 harness. The derived signing key must match genesis. |
+| `JAM_M2_LISTEN` | IPv6 listen address, e.g. `[::]:40005`. |
+| `JAM_M2_PUBLIC_ADDR` | Public IPv6 address and port matching the local validator's genesis metadata. |
+| `JAM_M2_DATA_PATH` | Writable data directory. Its `rocksdb` subdirectory must not exist. |
+| `JAM_M2_LOG_LEVEL` | Optional Docker log level. An explicit `RUST_LOG` takes precedence. |
+
+The runner discovers peers from validator metadata. Genesis initialization and configured author keys are available while the M2 network protocols, TLS identity, chain sync and restart support remain in development.
 
 ## Conformance Testing
 

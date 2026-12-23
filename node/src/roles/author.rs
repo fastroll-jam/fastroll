@@ -1,6 +1,6 @@
 //! Block author role
 use crate::{
-    keystore::{load_author_secret_key, load_dev_accounts},
+    keystore::load_dev_accounts,
     roles::executor::{
         BlockExecutionError, BlockExecutionHeaderMarkers, BlockExecutionOutput, BlockExecutor,
     },
@@ -24,7 +24,6 @@ use fr_crypto::{
     error::CryptoError, traits::VrfSignature, types::BandersnatchSecretKey,
     vrf::bandersnatch_vrf::VrfProver,
 };
-use fr_network::manager::LocalNodeInfo;
 use fr_state::{error::StateManagerError, types::SlotSealer};
 use fr_storage::node_storage::NodeStorage;
 use std::sync::Arc;
@@ -56,8 +55,6 @@ pub enum BlockAuthorError {
     InvalidBlockSealOutput,
     #[error("System time is before the JAM common era")]
     InvalidSysTime,
-    #[error("Author key is not found from the keystore")]
-    AuthorKeyNotFound,
 }
 
 struct AuthorInfo {
@@ -74,21 +71,15 @@ pub struct BlockAuthor {
 }
 
 impl BlockAuthor {
-    pub fn new(
-        validator_index: ValidatorIndex,
-        local_node_info: LocalNodeInfo,
-    ) -> Result<Self, BlockAuthorError> {
-        let author_pub_key = local_node_info.bandersnatch_key();
-        let author_sk =
-            load_author_secret_key(author_pub_key).ok_or(BlockAuthorError::AuthorKeyNotFound)?;
-        Ok(Self {
+    pub fn new(validator_index: ValidatorIndex, author_sk: BandersnatchSecretKey) -> Self {
+        Self {
             new_block: Block::default(),
             author_info: AuthorInfo {
                 author_index: validator_index,
                 author_sk,
             },
             with_ancestors: false,
-        })
+        }
     }
 
     /// Note: test-only

@@ -57,10 +57,17 @@ async fn init_with_genesis_state(
     let node_info = dev_account_name.load_validator_key_info();
     let socket_addr = node_info.socket_addr;
     let network_manager =
-        Arc::new(NetworkManager::new(node_info.clone(), QuicEndpoint::new(socket_addr_v6)).await?);
+        Arc::new(NetworkManager::new(node_info.clone(), QuicEndpoint::new(socket_addr_v6)?).await?);
 
     // Construct JamNode
-    let node = JamNode::new(node_info, storage, network_manager);
+    let node = JamNode::new(
+        node_info,
+        fr_node::keystore::load_dev_accounts()
+            .fergie
+            .bandersnatch_secret_key(),
+        storage,
+        network_manager,
+    );
 
     // Load initial validator peers from the genesis validator set state
     node.network_manager()

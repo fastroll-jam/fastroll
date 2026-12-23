@@ -66,11 +66,14 @@ impl SecretKey for Ed25519SecretKey {
         sk
     }
 
-    fn from_seed(_seed: &[u8; 32]) -> Result<Self, CryptoError> {
-        unimplemented!()
+    fn from_seed(seed: &[u8; 32]) -> Result<Self, CryptoError> {
+        Ok(Self(ByteArray(*seed)))
     }
 
     fn public_key(&self) -> Result<Self::PublicKey, CryptoError> {
-        unimplemented!()
+        let signing_key = ed25519_consensus::SigningKey::try_from(self.as_slice())?;
+        Ok(Ed25519PubKey::from_slice(
+            signing_key.verification_key().as_bytes(),
+        )?)
     }
 }

@@ -43,6 +43,8 @@ pub enum CliCommand {
         #[arg(long, default_value_t = DEFAULT_ROCKSDB_PATH.to_string())]
         db_path: String,
     },
+    /// Run a JAM node with M2 harness environment configuration
+    M2,
     /// Run JAM block importer as fuzz target
     Fuzz {
         #[arg(long, default_value_t = DEFAULT_FUZZER_SOCKET.to_string())]

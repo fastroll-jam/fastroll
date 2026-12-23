@@ -22,12 +22,12 @@ pub struct QuicEndpoint {
 }
 
 impl QuicEndpoint {
-    pub fn new(listen_addr: SocketAddrV6) -> Self {
+    pub fn new(listen_addr: SocketAddrV6) -> Result<Self, NetworkError> {
         // Using dangerous certs
         let (certs, key) = load_mock_certs_and_key();
-        Self {
-            inner: Self::configure_endpoint(listen_addr, certs, key),
-        }
+        Ok(Self {
+            inner: Self::configure_endpoint(listen_addr, certs, key)?,
+        })
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr, NetworkError> {
@@ -59,12 +59,11 @@ impl QuicEndpoint {
         listen_addr: SocketAddrV6,
         certs: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
-    ) -> quinn::Endpoint {
+    ) -> Result<quinn::Endpoint, NetworkError> {
         let listen_addr = SocketAddr::new(IpAddr::V6(*listen_addr.ip()), listen_addr.port());
-        let mut endpoint =
-            quinn::Endpoint::server(Self::server_config(certs, key), listen_addr).unwrap();
+        let mut endpoint = quinn::Endpoint::server(Self::server_config(certs, key), listen_addr)?;
         endpoint.set_default_client_config(Self::client_config());
-        endpoint
+        Ok(endpoint)
     }
 
     fn server_config(
