@@ -14,6 +14,10 @@ Notable changes to FastRoll, per release. The format is based on [Keep a Changel
 
 ## [Unreleased]
 
+### Fixed
+
+- Reuse Safrole ring verifiers and roots only for the requested validator set, including after rejection of an epoch-changing block.
+
 ## [0.3.5] - 2026-12-21
 
 Graypaper: 0.8.1

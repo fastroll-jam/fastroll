@@ -1,9 +1,14 @@
-use fr_block::types::extrinsics::tickets::TicketsXt;
+use fr_block::types::extrinsics::tickets::{TicketsXt, TicketsXtEntry};
 use fr_common::{TimeslotIndex, EPOCH_LENGTH};
 use fr_crypto::{
-    types::{BandersnatchRingRoot, Ed25519PubKey, ValidatorKey, ValidatorKeySet, ValidatorKeys},
-    vrf::bandersnatch_vrf::RingVrfVerifier,
+    traits::SecretKey,
+    types::{
+        BandersnatchRingRoot, BandersnatchSecretKey, Ed25519PubKey, ValidatorKey, ValidatorKeySet,
+        ValidatorKeys,
+    },
+    vrf::bandersnatch_vrf::{RingVrfProver, RingVrfVerifier},
 };
+use fr_extrinsics::validation::error::XtError;
 use fr_node::genesis::load_genesis_validator_set;
 use fr_state::{
     cache::StateMut,
@@ -16,6 +21,7 @@ use fr_state::{
     },
 };
 use fr_transition::{
+    error::TransitionError,
     ring_cache::{compute_effective_staging_set_hash, schedule_ring_cache_update},
     state::{safrole::transition_safrole, timeslot::transition_timeslot},
 };
@@ -139,14 +145,6 @@ impl RingCacheHarness {
         let new_staging_set_cloned = new_staging_set.clone();
         let staging_set = StagingSet(new_staging_set_cloned.clone());
         let staging_set_hash = compute_effective_staging_set_hash(&staging_set, &punish_set)?;
-        schedule_ring_cache_update(
-            self.manager.clone(),
-            timeslot_index,
-            staging_set.clone(),
-            punish_set,
-            staging_set_hash.clone(),
-        );
-
         self.manager
             .with_mut_staging_set(
                 StateMut::Update,
@@ -158,7 +156,14 @@ impl RingCacheHarness {
             .await?;
 
         self.manager
-            .update_last_staging_set_transition_context(timeslot_index, staging_set_hash);
+            .update_last_staging_set_transition_context(timeslot_index, staging_set_hash.clone());
+        schedule_ring_cache_update(
+            self.manager.clone(),
+            timeslot_index,
+            staging_set,
+            punish_set,
+            staging_set_hash,
+        );
 
         Ok(())
     }
@@ -562,5 +567,99 @@ async fn ring_cache_safrole_fallback_mode() -> Result<(), Box<dyn Error>> {
     let (curr, _staging) = manager.ring_cache_snapshot();
     assert_eq!(curr.as_ref().unwrap().ring_root, safrole_state.ring_root);
 
+    Ok(())
+}
+
+/// Validates a ticket against the restored pending set after an unsuccessful epoch transition.
+#[tokio::test]
+async fn test_ring_cache_ticket_after_failed_epoch_transition() -> Result<(), Box<dyn Error>> {
+    let temp_dir = tempdir()?;
+    let harness = RingCacheHarness::new(temp_dir.path().join("ring_cache_test")).await?;
+    let manager = harness.manager();
+    let secret = BandersnatchSecretKey::from_seed(&[42; 32])?;
+    let mut pending_set = harness.genesis_validator_set();
+    pending_set[0].bandersnatch = secret.public_key()?;
+    let next_pending_set = rotate_validator_set(&pending_set);
+    let pending_ring_root = compute_ring_root(&pending_set);
+    manager
+        .with_mut_safrole(
+            StateMut::Update,
+            |safrole| -> Result<(), StateManagerError> {
+                safrole.pending_set = pending_set.clone();
+                safrole.ring_root = pending_ring_root.clone();
+                Ok(())
+            },
+        )
+        .await?;
+    harness.set_timeslot(1).await?;
+    harness.transition_staging_set(1, &next_pending_set).await?;
+    let staging = harness.wait_for_staging_cache_entry_update(1).await;
+    assert_ne!(staging.ring_root, pending_ring_root);
+    manager.commit_dirty_cache().await?;
+
+    let prover = RingVrfProver::from_secret_key(0, pending_set.clone(), &secret)?;
+    let entropy = manager.get_epoch_entropy().await?;
+    let ticket = TicketsXtEntry::new(&prover, 0, entropy.second_history())?;
+    let tickets = TicketsXt {
+        items: vec![ticket],
+    };
+
+    // A competing block advances to the next epoch before failing ticket validation.
+    let next_epoch_slot = EPOCH_LENGTH as TimeslotIndex;
+    harness.set_timeslot(next_epoch_slot).await?;
+    manager.commit_and_rotate_ring_cache();
+    let result = transition_safrole(
+        manager.clone(),
+        &Timeslot::new(1),
+        &Timeslot::new(next_epoch_slot),
+        true,
+        &tickets,
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(TransitionError::XtError(XtError::InvalidTicketProof(_)))
+    ));
+    manager.rollback_dirty_cache();
+
+    assert_eq!(manager.get_safrole().await?.pending_set, pending_set);
+    let (curr, _) = manager.ring_cache_snapshot();
+    assert_eq!(curr.unwrap().validator_set, next_pending_set);
+
+    // A sibling from the same parent stays in the original epoch and carries a valid ticket.
+    harness.set_timeslot(2).await?;
+    transition_safrole(
+        manager.clone(),
+        &Timeslot::new(1),
+        &Timeslot::new(2),
+        false,
+        &tickets,
+    )
+    .await?;
+    assert_eq!(manager.get_safrole().await?.ticket_accumulator.len(), 1);
+    assert_eq!(
+        manager.ring_cache_snapshot().0.unwrap().ring_root,
+        pending_ring_root
+    );
+    Ok(())
+}
+
+/// Regenerates the staging verifier when the requested validator set differs from the cached set.
+#[tokio::test]
+async fn test_ring_cache_staging_uses_requested_validator_set() -> Result<(), Box<dyn Error>> {
+    let temp_dir = tempdir()?;
+    let harness = RingCacheHarness::new(temp_dir.path().join("ring_cache_test")).await?;
+    let manager = harness.manager();
+    let prior_set = harness.genesis_validator_set();
+    let requested_set = rotate_validator_set(&prior_set);
+    harness.transition_staging_set(1, &prior_set).await?;
+    let cached = harness.wait_for_staging_cache_entry_update(1).await;
+    let expected_root = compute_ring_root(&requested_set);
+    assert_ne!(cached.ring_root, expected_root);
+
+    let (_, ring_root) = manager
+        .get_or_generate_staging_ring_context(2, &requested_set)
+        .await?;
+    assert_eq!(ring_root, expected_root);
     Ok(())
 }

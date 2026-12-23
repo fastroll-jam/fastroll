@@ -112,10 +112,10 @@ impl RingCache {
     }
 }
 
-/// Context of the last transitioned staging set used for identifying validity of RingVrfVerifier in ring cache.
+/// Context of the last staging-set transition used to guard background ring-cache updates.
 #[derive(Clone, Debug, Default)]
 pub struct LastStagingSetTransitionContext {
-    /// Timeslot index for the last RingVrfVerifier update.
+    /// Timeslot index of the last staging-set transition.
     pub last_staging_set_transition_slot: TimeslotIndex,
     /// Hash of the effective staging set (with offenders removed) used to derive the last RingVrfVerifier.
     pub last_effective_staging_set_hash: Hash32,
@@ -322,31 +322,9 @@ impl StateManager {
         curr_timeslot_index: TimeslotIndex,
         validator_set: &ValidatorKeySet,
     ) -> Result<(RingVrfVerifier, BandersnatchRingRoot), StateManagerError> {
-        // Check the cache
-        if let Some(RingContext {
-            inserted_at,
-            validator_set,
-            verifier,
-            ring_root,
-        }) = self.ring_cache_read_guard().curr()
-        {
-            // Validate if the `curr` ring cache holds the correct latest ring context
-            let LastStagingSetTransitionContext {
-                last_staging_set_transition_slot,
-                last_effective_staging_set_hash,
-            } = self.last_staging_set_transition_context();
-
-            if last_staging_set_transition_slot < *inserted_at {
-                return Ok((verifier.clone(), ring_root.clone()));
-            }
-
-            // Extra check for the same-slot fork making the ring cache stale
-            if last_staging_set_transition_slot == *inserted_at {
-                let expected_effective_staging_set_hash =
-                    hash::<Blake2b256>(&StagingSet(validator_set.clone()).encode()?)?;
-                if last_effective_staging_set_hash == expected_effective_staging_set_hash {
-                    return Ok((verifier.clone(), ring_root.clone()));
-                }
+        if let Some(entry) = self.ring_cache_read_guard().curr() {
+            if &entry.validator_set == validator_set {
+                return Ok((entry.verifier.clone(), entry.ring_root.clone()));
             }
         }
 
@@ -373,28 +351,9 @@ impl StateManager {
         curr_timeslot_index: TimeslotIndex,
         validator_set: &ValidatorKeySet,
     ) -> Result<(RingVrfVerifier, BandersnatchRingRoot), StateManagerError> {
-        // Check the cache
-        if let Some(RingContext {
-            inserted_at,
-            validator_set,
-            verifier,
-            ring_root,
-        }) = self.ring_cache_read_guard().staging()
-        {
-            let expected_effective_staging_set_hash =
-                hash::<Blake2b256>(&StagingSet(validator_set.clone()).encode()?)?;
-
-            // The cache entry is valid only if StagingSet was not mutated after its insertion
-            // Check both the transition slot and the effective staging set hash
-            let LastStagingSetTransitionContext {
-                last_staging_set_transition_slot,
-                last_effective_staging_set_hash,
-            } = self.last_staging_set_transition_context();
-
-            if last_staging_set_transition_slot <= *inserted_at
-                && last_effective_staging_set_hash == expected_effective_staging_set_hash
-            {
-                return Ok((verifier.clone(), ring_root.clone()));
+        if let Some(entry) = self.ring_cache_read_guard().staging() {
+            if &entry.validator_set == validator_set {
+                return Ok((entry.verifier.clone(), entry.ring_root.clone()));
             }
         }
 
@@ -456,10 +415,8 @@ impl StateManager {
     /// This is invoked at the very beginning of epoch-changing STFs, so that if StagingSet gets
     /// updated in the same block, it can be cached into the right place (`staging`).
     ///
-    /// Note: `staging` ring cache entry might be stale if the `schedule_ring_cache_update` task
-    /// fired in the previous epoch has not been completed yet. In that case, the consumer of the
-    /// ring cache is responsible for checking the freshness of the ring cache entry by comparing
-    /// `StateManager.last_staging_set_transition_slot` and `RingContext.inserted_at`.
+    /// The staged entry may be stale if its background update has not completed or a block is rejected.
+    /// Cache lookups check the requested validator set before reusing an entry.
     pub fn commit_and_rotate_ring_cache(&self) {
         let mut guard = self.ring_cache_write_guard();
         guard.rotate();
@@ -472,21 +429,26 @@ impl StateManager {
         &self,
         new_offenders: &[Ed25519PubKey],
     ) -> Result<(), StateManagerError> {
+        if new_offenders.is_empty() {
+            return Ok(());
+        }
+
         let mut guard = self.ring_cache_write_guard();
         let mut staging_set_hash = None;
         if let Some(ref mut staging_entry) = guard.staging {
-            let has_offender = staging_entry
-                .validator_set
-                .nullify_punished_validators(new_offenders);
-            if has_offender {
-                // Recompute the verifier and the ring root
-                let verifier = RingVrfVerifier::new(&staging_entry.validator_set)?;
+            let mut validator_set = staging_entry.validator_set.clone();
+            if validator_set.nullify_punished_validators(new_offenders) {
+                let verifier = RingVrfVerifier::new(&validator_set)?;
                 let ring_root = verifier.compute_ring_root()?;
-                staging_entry.verifier = verifier;
-                staging_entry.ring_root = ring_root;
-
-                let staging_set = StagingSet(staging_entry.validator_set.clone());
+                let staging_set = StagingSet(validator_set.clone());
                 staging_set_hash = Some(hash::<Blake2b256>(&staging_set.encode()?)?);
+
+                *staging_entry = RingContext {
+                    inserted_at: staging_entry.inserted_at,
+                    validator_set,
+                    verifier,
+                    ring_root,
+                };
             }
         }
 
