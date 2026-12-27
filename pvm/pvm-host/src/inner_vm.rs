@@ -53,7 +53,7 @@ impl InnerPVM {
         }
         Ok(Self {
             program_state: module.program_state.clone(),
-            memory: Memory::default(),
+            memory: Memory::new_inner(),
             pc,
             is_basic_block_gas_charged: false,
             module_handle,

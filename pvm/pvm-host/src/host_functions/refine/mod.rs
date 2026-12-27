@@ -14,7 +14,7 @@ use crate::{
 };
 use fr_codec::prelude::*;
 use fr_common::{
-    Hash32, ServiceId, TimeslotIndex, UnsignedGas, MAX_EXPORTS_PER_PACKAGE, SEGMENT_SIZE,
+    Hash32, ServiceId, SignedGas, TimeslotIndex, UnsignedGas, MAX_EXPORTS_PER_PACKAGE, SEGMENT_SIZE,
 };
 use fr_pvm_core::{
     interpreter::Interpreter,
@@ -30,7 +30,7 @@ use fr_pvm_types::{
     exit_reason::ExitReason,
 };
 use fr_state::{provider::HostStateProvider, types::Timeslot};
-use std::{marker::PhantomData, sync::Arc};
+use std::{marker::PhantomData, mem, sync::Arc};
 
 pub struct RefineHostFunction<S> {
     _phantom: PhantomData<S>,
@@ -412,26 +412,20 @@ impl<S: HostStateProvider> RefineHostFunction<S> {
 
         // --- OK (with HUH checks)
 
-        // conditionally clear values
-        if mode < 3 {
-            let address_offset = (inner_memory_page_offset * PAGE_SIZE) as MemAddress;
-            let data_size = pages_count * PAGE_SIZE;
-            let Ok(_) = inner_memory_mut.write_bytes(address_offset, &vec![0u8; data_size]) else {
-                continue_huh!(gas)
-            };
-        }
-
-        // set access types
         let access_type = match mode {
             0 => AccessType::Inaccessible,
             1 | 3 => AccessType::ReadOnly,
             2 | 4 => AccessType::ReadWrite,
             _ => continue_huh!(gas),
         };
-        let Ok(_) = inner_memory_mut.set_page_range_access(page_start..page_end, access_type)
-        else {
-            continue_huh!(gas)
+        let result = if mode < 3 {
+            inner_memory_mut.reset_page_range_access(page_start..page_end, access_type)
+        } else {
+            inner_memory_mut.set_page_range_access(page_start..page_end, access_type)
         };
+        if result.is_err() {
+            continue_huh!(gas)
+        }
 
         tracing::debug!("PAGES instance_id={inner_vm_id} mode={mode} pages={page_start}..{page_end} access={access_type:?}");
         continue_ok!(gas)
@@ -494,33 +488,32 @@ impl<S: HostStateProvider> RefineHostFunction<S> {
 
         // --- PVM Invocation
 
-        // Construct a new `VMState` for the general invocation function.
-        let mut inner_vm_state_copy = VMState {
+        let gas_counter: SignedGas = gas_limit
+            .try_into()
+            .map_err(|_| HostCallError::GasLimitOverflow(gas_limit))?;
+        let mut inner_vm_state = VMState {
             regs,
-            memory: inner_vm_mut.memory.clone(),
+            memory: mem::take(&mut inner_vm_mut.memory),
             pc: inner_vm_mut.pc,
-            gas_counter: gas_limit
-                .try_into()
-                .map_err(|_| HostCallError::GasLimitOverflow(gas_limit))?,
+            gas_counter,
             is_basic_block_gas_charged: inner_vm_mut.is_basic_block_gas_charged,
         };
 
-        // Invoke the PVM on the program of the module that `machine` instantiated
-        let inner_vm_program_state = inner_vm_mut.program_state.clone();
-        let inner_vm_exit_reason =
-            Interpreter::invoke_general(&mut inner_vm_state_copy, &inner_vm_program_state)?
-                .exit_reason;
+        let inner_vm_program_state = &inner_vm_mut.program_state;
+        let invocation_result =
+            Interpreter::invoke_general(&mut inner_vm_state, inner_vm_program_state);
 
-        // Apply the mutation of the `VMState` to the InnerVM state of the refine context
-        inner_vm_mut.pc = inner_vm_state_copy.pc;
-        inner_vm_mut.memory = inner_vm_state_copy.memory;
-        inner_vm_mut.is_basic_block_gas_charged = inner_vm_state_copy.is_basic_block_gas_charged;
+        // Restore ownership even if the interpreter returns an internal error.
+        inner_vm_mut.memory = inner_vm_state.memory;
+        inner_vm_mut.pc = inner_vm_state.pc;
+        inner_vm_mut.is_basic_block_gas_charged = inner_vm_state.is_basic_block_gas_charged;
+        let inner_vm_exit_reason = invocation_result?.exit_reason;
 
         // 112-byte mem write
-        let inner_vm_remaining_gas = inner_vm_state_copy.gas_counter.max(0) as UnsignedGas; // g_R'
+        let inner_vm_remaining_gas = inner_vm_state.gas_counter.max(0) as UnsignedGas; // g_R'
         let mut host_buf = vec![];
         inner_vm_remaining_gas.encode_to_fixed(&mut host_buf, 8)?;
-        for reg in inner_vm_state_copy.regs {
+        for reg in inner_vm_state.regs {
             reg.encode_to_fixed(&mut host_buf, 8)?;
         }
         // `ϱ' = ϱ - g + g_R'`
@@ -531,7 +524,7 @@ impl<S: HostStateProvider> RefineHostFunction<S> {
         tracing::debug!("INVOKE instance_id={inner_vm_id} exit_reason={inner_vm_exit_reason:?}");
         match inner_vm_exit_reason {
             ExitReason::HostCall(host_call_id) => {
-                inner_vm_mut.pc = Interpreter::next_pc(inner_vm_mut.pc, &inner_vm_program_state);
+                inner_vm_mut.pc = Interpreter::next_pc(inner_vm_mut.pc, inner_vm_program_state);
                 continue_with_vm_change!(
                     gas: gas_charge,
                     r7: HOST,

@@ -20,7 +20,9 @@ use fr_pvm_core::state::{
 };
 use fr_pvm_types::{
     common::{MemAddress, RegValue},
-    constants::{INIT_ZONE_SIZE, MAX_INNER_PVM_INSTANCES, MAX_MODULE_HANDLES_IN_USE, PAGE_SIZE},
+    constants::{
+        INIT_ZONE_SIZE, MAX_INNER_PVM_INSTANCES, MAX_MODULE_HANDLES_IN_USE, MEMORY_SIZE, PAGE_SIZE,
+    },
     exit_reason::ExitReason,
 };
 use std::{error::Error, sync::Arc};
@@ -126,6 +128,91 @@ fn expunge_module(
     module_handle: usize,
 ) -> Result<HostCallResult, Box<dyn Error>> {
     expunge(context, 1, module_handle as RegValue)
+}
+
+/// Runs `pages` on inner VM 0 with the page offset `p`, the page count `c` and the mode `r`.
+fn pages(
+    context: &mut InvocationContext<MockStateManager>,
+    page_offset: RegValue,
+    pages_count: RegValue,
+    mode: RegValue,
+) -> Result<HostCallResult, Box<dyn Error>> {
+    let vm = VMStateBuilder::builder()
+        .with_gas_counter(SignedGas::MAX)
+        .with_reg(7, 0u64)
+        .with_reg(8, page_offset)
+        .with_reg(9, pages_count)
+        .with_reg(10, mode)
+        .build();
+    Ok(RefineHostFunction::<MockStateManager>::host_pages(
+        &vm, context,
+    )?)
+}
+
+/// Creates inner VM 0 through `machine` with no pages allocated.
+fn machine_context(program: &[u8]) -> Result<InvocationContext<MockStateManager>, Box<dyn Error>> {
+    let mut context = InvocationContextBuilder::refine_context_builder()
+        .with_program_modules(program_modules(program, 1)?)
+        .build();
+    assert_eq!(
+        machine(&mut context, 0, 0)?,
+        continue_result(0, MACHINE_GAS)
+    );
+    Ok(context)
+}
+
+/// Transfers octets between the host and inner VM 0.
+fn peek_or_poke(
+    context: &mut InvocationContext<MockStateManager>,
+    is_peek: bool,
+    inner_offset: RegValue,
+    bytes: &[u8],
+) -> Result<(HostCallResult, Vec<u8>), Box<dyn Error>> {
+    let mut vm = VMStateBuilder::builder()
+        .with_gas_counter(100_000)
+        .with_reg(7, 0u64)
+        .with_reg(8, READABLE_PAGE_OFFSET)
+        .with_reg(9, inner_offset)
+        .with_reg(10, bytes.len() as RegValue)
+        .with_mem_data(READABLE_PAGE_OFFSET, bytes)?
+        .with_mem_writable_range(
+            READABLE_PAGE_OFFSET..READABLE_PAGE_OFFSET + PAGE_SIZE as MemAddress,
+        )?
+        .build();
+    let result = if is_peek {
+        RefineHostFunction::<MockStateManager>::host_peek(&vm, context)?
+    } else {
+        RefineHostFunction::<MockStateManager>::host_poke(&vm, context)?
+    };
+    VMStateMutator::apply_host_call_state_change(&mut vm, &result.vm_change)?;
+    Ok((
+        result,
+        vm.memory.read_bytes(READABLE_PAGE_OFFSET, bytes.len())?,
+    ))
+}
+
+fn poke(
+    context: &mut InvocationContext<MockStateManager>,
+    inner_offset: RegValue,
+    bytes: &[u8],
+) -> Result<RegValue, Box<dyn Error>> {
+    let (result, _) = peek_or_poke(context, false, inner_offset, bytes)?;
+    assert_eq!(result.exit_reason, ExitReason::Continue);
+    Ok(result.vm_change.r7_write.ok_or("poke returned no code")?)
+}
+
+fn peek(
+    context: &mut InvocationContext<MockStateManager>,
+    inner_offset: RegValue,
+    expected_code: RegValue,
+    expected_bytes: &[u8],
+) -> Result<(), Box<dyn Error>> {
+    let (result, bytes) =
+        peek_or_poke(context, true, inner_offset, &vec![9; expected_bytes.len()])?;
+    assert_eq!(result.exit_reason, ExitReason::Continue);
+    assert_eq!(result.vm_change.r7_write, Some(expected_code));
+    assert_eq!(bytes, expected_bytes);
+    Ok(())
 }
 
 mod compile_tests {
@@ -828,23 +915,121 @@ mod expunge_tests {
 mod pages_tests {
     use super::*;
 
-    /// Runs `pages` on inner VM 0 with the page offset `p`, the page count `c` and the mode `r`.
-    fn pages(
-        context: &mut InvocationContext<MockStateManager>,
-        page_offset: RegValue,
-        pages_count: RegValue,
-        mode: RegValue,
-    ) -> Result<HostCallResult, Box<dyn Error>> {
-        let vm = VMStateBuilder::builder()
-            .with_gas_counter(100_000)
-            .with_reg(7, 0u64)
-            .with_reg(8, page_offset)
-            .with_reg(9, pages_count)
-            .with_reg(10, mode)
-            .build();
-        Ok(RefineHostFunction::<MockStateManager>::host_pages(
-            &vm, context,
-        )?)
+    #[test]
+    fn test_pages_modes_and_atomic_failures() -> Result<(), Box<dyn Error>> {
+        let mut context = machine_context(&SINGLE_TRAP)?;
+        let p = 16u64;
+        let address = p * PAGE_SIZE as RegValue;
+        let boundary = address + PAGE_SIZE as RegValue - 1;
+        let ok = HostCallReturnCode::OK as RegValue;
+        let oob = HostCallReturnCode::OOB as RegValue;
+        let huh = HostCallReturnCode::HUH as RegValue;
+
+        peek(&mut context, address, oob, &[9])?;
+        assert_eq!(
+            pages(&mut context, p, 1, 2)?,
+            continue_result(ok, pages_gas(2, 1))
+        );
+        assert_eq!(poke(&mut context, boundary, &[7])?, ok);
+        // Changing permissions over a mixture of mapped and unmapped pages changes neither.
+        for mode in [3, 4] {
+            assert_eq!(
+                pages(&mut context, p, 2, mode)?,
+                continue_result(huh, pages_gas(mode, 2))
+            );
+            peek(&mut context, boundary, ok, &[7])?;
+            peek(&mut context, boundary + 1, oob, &[9])?;
+            assert_eq!(poke(&mut context, boundary, &[7])?, ok);
+        }
+        assert_eq!(poke(&mut context, boundary, &[8])?, ok);
+        assert_eq!(
+            pages(&mut context, p + 1, 1, 1)?,
+            continue_result(ok, pages_gas(1, 1))
+        );
+        // The following page is zero-filled and readable. A write crossing into it fails atomically.
+        peek(&mut context, boundary, ok, &[8, 0])?;
+        assert_eq!(poke(&mut context, boundary, &[4, 5])?, oob);
+        peek(&mut context, boundary, ok, &[8, 0])?;
+
+        // Modes 3 and 4 preserve values, whereas modes 1, 2 and 0 clear them.
+        assert_eq!(
+            pages(&mut context, p, 2, 3)?,
+            continue_result(ok, pages_gas(3, 2))
+        );
+        assert_eq!(poke(&mut context, boundary, &[4])?, oob);
+        assert_eq!(
+            pages(&mut context, p, 2, 4)?,
+            continue_result(ok, pages_gas(4, 2))
+        );
+        peek(&mut context, boundary, ok, &[8, 0])?;
+        assert_eq!(poke(&mut context, boundary, &[4, 5])?, ok);
+        assert_eq!(
+            pages(&mut context, p, 1, 1)?,
+            continue_result(ok, pages_gas(1, 1))
+        );
+        peek(&mut context, boundary, ok, &[0, 5])?;
+        assert_eq!(
+            pages(&mut context, p + 1, 1, 3)?,
+            continue_result(ok, pages_gas(3, 1))
+        );
+        assert_eq!(
+            pages(&mut context, p + 1, 1, 2)?,
+            continue_result(ok, pages_gas(2, 1))
+        );
+        peek(&mut context, boundary, ok, &[0, 0])?;
+        assert_eq!(poke(&mut context, boundary + 1, &[6])?, ok);
+        assert_eq!(
+            pages(&mut context, p + 1, 1, 3)?,
+            continue_result(ok, pages_gas(3, 1))
+        );
+        assert_eq!(
+            pages(&mut context, p + 1, 1, 0)?,
+            continue_result(ok, pages_gas(0, 1))
+        );
+        peek(&mut context, boundary + 1, oob, &[9])?;
+        assert_eq!(
+            pages(&mut context, p + 1, 1, 4)?,
+            continue_result(huh, pages_gas(4, 1))
+        );
+        assert_eq!(
+            pages(&mut context, p + 1, 1, 2)?,
+            continue_result(ok, pages_gas(2, 1))
+        );
+        peek(&mut context, boundary + 1, ok, &[0])?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_pages_large_range_and_address_bounds() -> Result<(), Box<dyn Error>> {
+        let mut context = machine_context(&SINGLE_TRAP)?;
+        let p = 16u64;
+        let page_end = (MEMORY_SIZE / PAGE_SIZE - 1) as RegValue;
+        let last_address = page_end * PAGE_SIZE as RegValue - 1;
+        let c = page_end - p;
+        let ok = HostCallReturnCode::OK as RegValue;
+        let huh = HostCallReturnCode::HUH as RegValue;
+        let oob = HostCallReturnCode::OOB as RegValue;
+        assert_eq!(
+            pages(&mut context, p, c, 1)?,
+            continue_result(ok, pages_gas(1, c))
+        );
+        peek(&mut context, last_address, ok, &[0])?;
+        peek(&mut context, last_address, oob, &[9, 9])?;
+        peek(&mut context, u32::MAX as RegValue + 1, oob, &[9])?;
+        assert_eq!(
+            pages(&mut context, page_end, 0, 4)?,
+            continue_result(ok, pages_gas(4, 0))
+        );
+        assert_eq!(
+            pages(&mut context, p - 1, 0, 4)?,
+            continue_result(huh, pages_gas(4, 0))
+        );
+        assert_eq!(
+            pages(&mut context, p, c, 0)?,
+            continue_result(ok, pages_gas(0, c))
+        );
+        peek(&mut context, last_address, oob, &[9])?;
+        Ok(())
     }
 
     #[test]
@@ -874,17 +1059,17 @@ mod pages_tests {
 mod invoke_tests {
     use super::*;
     use crate::host_functions::InnerPVMResultConstant;
-    use fr_pvm_core::state::memory::{AccessType, Memory};
 
     /// Offset of the 112-octet `invoke` argument, holding the encoded gas limit and registers
     const INVOKE_ARGUMENT_OFFSET: MemAddress = (INIT_ZONE_SIZE + PAGE_SIZE) as MemAddress;
 
-    /// Page that `LOAD_THEN_TRAP` reads, unmapped in a new inner VM
+    /// Page that `LOAD_STORE_THEN_TRAP` reads, unmapped in a new inner VM
     const LOADED_PAGE_ADDRESS: MemAddress = 0x20000;
 
-    /// A program whose only basic block is `load_u8 r0, 0x20000` followed by `trap`.
-    /// `|c| = 7`, `c = [load_u8, r0, E_4(0x20000), trap]`, `k = 0b1000001`
-    const LOAD_THEN_TRAP: [u8; 11] = [0, 0, 7, 52, 0, 0, 0, 2, 0, 0, 0b1000001];
+    /// A program that loads `r0` from `0x20001`, stores `r0` to `0x20002`, then traps.
+    const LOAD_STORE_THEN_TRAP: [u8; 18] = [
+        0, 0, 13, 52, 0, 1, 0, 2, 0, 59, 0, 2, 0, 2, 0, 0, 0b01000001, 0b00010000,
+    ];
 
     /// Returns the gas cost of the block that starts at 0.
     fn first_block_gas_cost(program_code: &[u8]) -> Result<UnsignedGas, Box<dyn Error>> {
@@ -908,15 +1093,6 @@ mod invoke_tests {
             .unwrap()
             .pvm_instances
             .get(&0)
-            .unwrap()
-    }
-
-    fn inner_pvm_0_mut(context: &mut InvocationContext<MockStateManager>) -> &mut InnerPVM {
-        context
-            .get_mut_refine_x()
-            .unwrap()
-            .pvm_instances
-            .get_mut(&0)
             .unwrap()
     }
 
@@ -985,29 +1161,61 @@ mod invoke_tests {
     #[test]
     fn test_invoke_keeps_gas_charged_flag_across_page_fault() -> Result<(), Box<dyn Error>> {
         setup_tracing();
-        let block_gas_cost = first_block_gas_cost(&LOAD_THEN_TRAP)?;
-        let mut context = context_with_inner_pvm(&LOAD_THEN_TRAP)?;
-        // A new inner VM has an empty `Memory`, so give it room for the loaded page
-        inner_pvm_0_mut(&mut context).memory =
-            Memory::new(LOADED_PAGE_ADDRESS as usize + PAGE_SIZE, PAGE_SIZE);
+        let block_gas_cost = first_block_gas_cost(&LOAD_STORE_THEN_TRAP)?;
+        let mut context = machine_context(&LOAD_STORE_THEN_TRAP)?;
 
-        // The block is charged before `load_u8` faults on the unmapped page
-        let (result_code, gas_limit) = invoke(&mut context, 1000)?;
-        assert_eq!(result_code, InnerPVMResultConstant::FAULT as RegValue);
-        assert_eq!(gas_limit, 1000 - block_gas_cost);
+        // The block is charged before `load_u8` faults at the page address, not the byte address.
+        let result = invoke_from_host_gas(&mut context, 1000, 100_000)?;
+        assert_eq!(
+            result.vm_change.r7_write,
+            Some(InnerPVMResultConstant::FAULT as RegValue)
+        );
+        assert_eq!(
+            result.vm_change.r8_write,
+            Some(LOADED_PAGE_ADDRESS as RegValue)
+        );
+        assert_eq!(
+            result.vm_change.gas_charge,
+            INVOKE_BASE_GAS + block_gas_cost
+        );
         assert_eq!(inner_pvm_0(&mut context).pc, 0);
         assert!(inner_pvm_0(&mut context).is_basic_block_gas_charged);
 
-        // Mapping the page and resuming at `load_u8` charges nothing again
-        inner_pvm_0_mut(&mut context)
-            .memory
-            .set_address_range_access(
-                LOADED_PAGE_ADDRESS..LOADED_PAGE_ADDRESS + PAGE_SIZE as MemAddress,
-                AccessType::ReadWrite,
-            )?;
-        let (result_code, gas_limit_after_panic) = invoke(&mut context, gas_limit)?;
-        assert_eq!(result_code, InnerPVMResultConstant::PANIC as RegValue);
-        assert_eq!(gas_limit_after_panic, gas_limit);
+        // Map the page and supply nonzero data with `poke` before resuming the charged block.
+        let page_index = LOADED_PAGE_ADDRESS as RegValue / PAGE_SIZE as RegValue;
+        assert_eq!(
+            pages(&mut context, page_index, 1, 2)?.vm_change.r7_write,
+            Some(HostCallReturnCode::OK as RegValue)
+        );
+        assert_eq!(
+            poke(&mut context, LOADED_PAGE_ADDRESS as RegValue + 1, &[42])?,
+            HostCallReturnCode::OK as RegValue
+        );
+        let gas_limit = u64::from_le_bytes(
+            result.vm_change.memory_write.unwrap().write_data.as_slice()[..8].try_into()?,
+        );
+        assert_eq!(gas_limit, 1000 - block_gas_cost);
+        let result = invoke_from_host_gas(&mut context, gas_limit, 100_000)?;
+        assert_eq!(
+            result.vm_change.r7_write,
+            Some(InnerPVMResultConstant::PANIC as RegValue)
+        );
+        assert_eq!(result.vm_change.gas_charge, INVOKE_BASE_GAS);
+        let write_data = result.vm_change.memory_write.unwrap().write_data;
+        assert_eq!(
+            u64::from_le_bytes(write_data.as_slice()[..8].try_into()?),
+            gas_limit
+        );
+        assert_eq!(
+            u64::from_le_bytes(write_data.as_slice()[8..16].try_into()?),
+            42
+        );
+        peek(
+            &mut context,
+            LOADED_PAGE_ADDRESS as RegValue + 1,
+            HostCallReturnCode::OK as RegValue,
+            &[42, 42],
+        )?;
         Ok(())
     }
 
