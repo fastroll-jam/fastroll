@@ -16,6 +16,7 @@ Notable changes to FastRoll, per release. The format is based on [Keep a Changel
 
 ### Fixed
 
+- Provide sparse 32-bit memory for inner PVMs and implement all `pages` permission and clearing modes.
 - Reuse Safrole ring verifiers and roots only for the requested validator set, including after rejection of an epoch-changing block.
 
 ### Added
